@@ -19,7 +19,7 @@
     "test": "vitest run --exclude 'dist/**'"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@sweny-ai/core": "^0.1.0",
     "yaml": "^2.9.1",
     "zod": "^4.0.0"
