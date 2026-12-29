@@ -374,6 +374,50 @@ describe("spec: Dry-run semantics", () => {
     // All nodes in a linear (unconditional) workflow execute even in dry-run
     expect(results.size).toBe(3);
   });
+
+  it("passes only read tools to every node; write and unclassified tools are withheld and recorded", async () => {
+    const tool = (name: string, access?: "read" | "write") => ({
+      name,
+      description: name,
+      input_schema: { type: "object" },
+      ...(access ? { access } : {}),
+      handler: async () => ({}),
+    });
+    const skill: Skill = {
+      id: "mixed",
+      name: "Mixed",
+      description: "",
+      category: "general",
+      config: {},
+      tools: [tool("look", "read"), tool("post", "write"), tool("unknown")],
+    };
+    const wf: Workflow = {
+      id: "one",
+      name: "One",
+      description: "",
+      entry: "a",
+      nodes: { a: { name: "A", instruction: "Do A", skills: ["mixed"] } },
+      edges: [],
+    };
+    let seen: string[] = [];
+    let readOnly: unknown;
+    const claude: any = {
+      async run(opts: any) {
+        seen = opts.tools.map((t: any) => t.name);
+        readOnly = opts.readOnly;
+        return { status: "success", data: {}, toolCalls: [] };
+      },
+      async evaluate() {
+        throw new Error("should not evaluate");
+      },
+    };
+
+    const { results } = await execute(wf, { dryRun: true }, { skills: createSkillMap([skill]), claude, config: {} });
+
+    expect(seen).toEqual(["look"]);
+    expect(readOnly).toBe(true);
+    expect(results.get("a")!.skippedWrites).toEqual(["post", "unknown"]);
+  });
 });
 
 // ─── Spec Section: Input Augmentation ───────────────────────────
@@ -554,10 +598,10 @@ describe("spec: Context accumulation", () => {
     expect(contexts[0]).toEqual({ input: { alert: "test" } });
 
     // Node B: context has input + A's result
-    expect(contexts[1]).toEqual({ input: { alert: "test" }, a: { step: 1 } });
+    expect(contexts[1]).toEqual({ input: { alert: "test" }, a: { step: 1, evals: {} } });
 
     // Node C: context has input + A + B results
-    expect(contexts[2]).toEqual({ input: { alert: "test" }, a: { step: 1 }, b: { step: 2 } });
+    expect(contexts[2]).toEqual({ input: { alert: "test" }, a: { step: 1, evals: {} }, b: { step: 2, evals: {} } });
   });
 
   it("bounded cycle overwrites context with most recent result", async () => {
@@ -996,10 +1040,19 @@ describe("spec: JSON Schema", () => {
     expect(workflowJsonSchema.required).toContain("entry");
   });
 
-  it("node requires name and instruction", () => {
+  it("node requires name, and an agent node an instruction (a map node has none, spec v3)", () => {
     const nodeSchema = (workflowJsonSchema.properties.nodes as any).additionalProperties;
-    expect(nodeSchema.required).toContain("name");
-    expect(nodeSchema.required).toContain("instruction");
+    expect(nodeSchema.required).toEqual(["name"]);
+    expect(nodeSchema.else).toEqual({ $ref: "#/$defs/AgentNodeRules" });
+    expect(nodeSchema.then).toEqual({ $ref: "#/$defs/MapNodeRules" });
+    expect((workflowJsonSchema.$defs as any).AgentNodeRules.required).toEqual(["instruction"]);
+    expect((workflowJsonSchema.$defs as any).MapNodeRules.required).toEqual([
+      "kind",
+      "name",
+      "key",
+      "workflow",
+      "result",
+    ]);
   });
 
   it("edge requires from and to", () => {

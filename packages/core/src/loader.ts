@@ -16,20 +16,50 @@ import { parse as parseYaml } from "yaml";
 import { ZodError } from "zod";
 
 import type { Workflow } from "./types.js";
-import { workflowZ, validateWorkflow, preflightLegacyVerify, type WorkflowError } from "./schema.js";
+import {
+  workflowZ,
+  validateWorkflow,
+  preflightLegacyVerify,
+  type WorkflowError,
+  type WorkflowWarning,
+} from "./schema.js";
+import { approveDirectiveWarnings } from "./node-policy.js";
+import {
+  DEFAULT_MIGRATION_CONFIG,
+  migrateWorkflow,
+  migrationWarning,
+  type MigrationConfig,
+  type RawWorkflow,
+} from "./migrations.js";
 
 /** Structural/schema error. `code` is present only for structural errors. */
 export interface LoaderError {
   message: string;
-  code?: WorkflowError["code"] | "IO" | "PARSE" | "SCHEMA";
+  code?: WorkflowError["code"] | "IO" | "PARSE" | "SCHEMA" | "SPEC_VERSION";
   nodeId?: string;
 }
 
-export type LoaderResult = { ok: true; workflow: Workflow } | { ok: false; errors: LoaderError[] };
+export type LoaderResult =
+  | {
+      ok: true;
+      workflow: Workflow;
+      /** Non-fatal notes, e.g. the one-line "migrated in memory" warning. */
+      warnings?: string[];
+    }
+  | { ok: false; errors: LoaderError[] };
 
 export interface LoaderOptions {
   /** Optional set of known skill IDs for UNKNOWN_SKILL validation. */
   knownSkills?: Set<string>;
+  /** Spec version + migration registry. Defaults to the built-in one; tests inject their own. */
+  migration?: MigrationConfig;
+  /** Path shown in the migration warning. Set by loadAndValidateWorkflow. */
+  filePath?: string;
+  /**
+   * Set while loading a map node's child workflow file (#575): a child's own
+   * map nodes are not read further (nested maps are refused by validation).
+   */
+  child?: boolean;
 }
 
 /**
@@ -54,7 +84,7 @@ export function loadAndValidateWorkflow(filePath: string, options: LoaderOptions
     return { ok: false, errors: [{ message: `Could not parse "${filePath}": ${msg}`, code: "PARSE" }] };
   }
 
-  return validateParsed(raw, options);
+  return validateParsed(raw, { ...options, filePath: options.filePath ?? filePath });
 }
 
 /**
@@ -66,6 +96,18 @@ export function validateParsed(raw: unknown, options: LoaderOptions = {}): Loade
     const kind = raw === null ? "null" : Array.isArray(raw) ? "array" : typeof raw;
     return { ok: false, errors: [{ message: `Expected a workflow object, got ${kind}`, code: "SCHEMA" }] };
   }
+
+  // Apply spec_version migrations in memory (older versions), or refuse a
+  // version newer than this build supports. Runs first so a migration can
+  // reshape a file before the checks below see it.
+  const migrated = migrateWorkflow(raw as RawWorkflow, options.migration ?? DEFAULT_MIGRATION_CONFIG);
+  if (!migrated.ok) {
+    return { ok: false, errors: [{ message: migrated.message, code: "SPEC_VERSION" }] };
+  }
+  raw = migrated.workflow;
+  // An identity step (v2 -> v3) changes nothing the file does: no warning for it.
+  const warnings = migrated.changed ? [migrationWarning(migrated.from, migrated.to, options.filePath)] : [];
+  for (const note of migrated.notes) if (note.warning) warnings.push(note.warning);
 
   // Detect legacy `verify:` blocks (renamed to `eval:` in v0.2.0) before the
   // Zod parse. workflowZ is intentionally non-strict at the top level, so a
@@ -96,7 +138,16 @@ export function validateParsed(raw: unknown, options: LoaderOptions = {}): Loade
     return { ok: false, errors: [{ message: msg, code: "SCHEMA" }] };
   }
 
-  const structural = validateWorkflow(parsed, options.knownSkills);
+  // Map nodes (#575): a `workflow:` file path is read here, relative to this
+  // file, and replaced by the loaded child workflow, so the run, its journal
+  // hash and resume all bind to the child's content.
+  if (!options.child) {
+    const childErrors = readMapChildren(parsed, options);
+    if (childErrors.length > 0) return { ok: false, errors: childErrors };
+  }
+
+  const schemaWarnings: WorkflowWarning[] = [];
+  const structural = validateWorkflow(parsed, options.knownSkills, { warnings: schemaWarnings });
   if (structural.length > 0) {
     return {
       ok: false,
@@ -104,5 +155,31 @@ export function validateParsed(raw: unknown, options: LoaderOptions = {}): Loade
     };
   }
 
-  return { ok: true, workflow: parsed };
+  warnings.push(...schemaWarnings.map((w) => `${w.code}: ${w.message}`));
+  warnings.push(...approveDirectiveWarnings(parsed));
+  return warnings.length > 0 ? { ok: true, workflow: parsed, warnings } : { ok: true, workflow: parsed };
+}
+
+/**
+ * Replace each map node's `workflow: <file>` with the workflow that file holds
+ * (loaded and validated like any workflow file, read relative to the parent
+ * file). Without a parent file the path stays, and validation says so.
+ */
+function readMapChildren(workflow: Workflow, options: LoaderOptions): LoaderError[] {
+  const errors: LoaderError[] = [];
+  if (!options.filePath) return errors;
+  const base = path.dirname(path.resolve(options.filePath));
+  for (const [id, node] of Object.entries(workflow.nodes)) {
+    if (node.kind !== "map" || typeof node.workflow !== "string") continue;
+    const file = path.resolve(base, node.workflow);
+    const child = loadAndValidateWorkflow(file, { ...options, filePath: file, child: true });
+    if (!child.ok) {
+      for (const e of child.errors) {
+        errors.push({ ...e, message: `Map node "${id}" workflow "${node.workflow}": ${e.message}`, nodeId: id });
+      }
+      continue;
+    }
+    workflow.nodes[id] = { ...node, workflow: child.workflow };
+  }
+  return errors;
 }

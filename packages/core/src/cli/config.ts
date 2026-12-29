@@ -1,8 +1,10 @@
 import { execSync } from "node:child_process";
-import * as fs from "node:fs";
 import type { Command } from "commander";
 import type { McpServerConfig } from "../types.js";
 import type { FileConfig } from "./config-file.js";
+import { hasCodexLogin } from "../agent-env.js";
+import { registerDeprecatedFlags } from "./deprecated-flags.js";
+import { parseAcpAgent, unsupportedAgentError } from "../harness/agents.js";
 
 export interface CliConfig {
   // Coding agent
@@ -17,6 +19,8 @@ export interface CliConfig {
   /** Auth precedence mode: auto (default), api-key, or oauth. */
   swenyAuth: "auto" | "api-key" | "oauth";
   openaiApiKey: string;
+  /** Codex's own credential: CODEX_API_KEY, else CODEX_ACCESS_TOKEN. */
+  codexApiKey?: string;
   geminiApiKey: string;
 
   // Observability
@@ -26,12 +30,6 @@ export interface CliConfig {
   // Issue tracker
   issueTrackerProvider: string;
   linearApiKey: string;
-  linearTeamId: string;
-  linearBugLabelId: string;
-  linearTriageLabelId: string;
-  linearStateBacklog: string;
-  linearStateInProgress: string;
-  linearStatePeerReview: string;
 
   // Investigation params
   timeRange: string;
@@ -52,7 +50,6 @@ export interface CliConfig {
   noveltyMode: boolean;
   issueOverride: string;
   additionalInstructions: string;
-  serviceMapPath: string;
   githubToken: string;
   botToken: string;
 
@@ -70,7 +67,6 @@ export interface CliConfig {
   // GitLab credentials
   gitlabToken: string;
   gitlabProjectId: string;
-  gitlabBaseUrl: string;
 
   // Notification
   notificationProvider: string;
@@ -93,14 +89,6 @@ export interface CliConfig {
    */
   verbose: boolean;
   bell: boolean;
-
-  // Cache
-  cacheDir: string;
-  cacheTtl: number;
-  noCache: boolean;
-
-  // Output (file providers)
-  outputDir: string;
 
   // MCP servers for agent tool access
   mcpServers: Record<string, McpServerConfig>;
@@ -132,10 +120,13 @@ export interface CliConfig {
 export function registerTriageCommand(program: Command): Command {
   // NOTE: File-eligible options omit Commander defaults so parseCliInputs() can
   // distinguish "user passed flag" from "not passed" and fall through to .sweny.yml.
-  return program
+  const cmd = program
     .command("triage")
     .description("Run the SWEny triage workflow")
-    .option("--agent <provider>", "Coding agent: claude (default), codex, gemini")
+    .option(
+      "--agent <provider>",
+      "Coding agent: claude (default), codex, pi (experimental), or acp:<command> for any ACP agent (experimental)",
+    )
     .option("--coding-agent-provider <provider>", "Coding agent provider (alias for --agent)")
     .option("--observability-provider <provider>", "Observability provider (default: none)")
     .option("--issue-tracker-provider <provider>", "Issue tracker provider (default: github-issues)")
@@ -148,11 +139,16 @@ export function registerTriageCommand(program: Command): Command {
     .option("--severity-focus <focus>", "Severity level focus (default: errors)")
     .option("--service-filter <filter>", "Service filter pattern (default: *)")
     .option("--investigation-depth <depth>", "Investigation depth (default: standard)")
-    .option("--max-investigate-turns <n>", "Max Claude turns for investigation (default: 50)")
-    .option("--max-implement-turns <n>", "Max Claude turns for implementation (default: 30)")
+    .option("--max-investigate-turns <n>", "Max coding agent turns for investigation (default: 50)")
+    .option("--max-implement-turns <n>", "Max coding agent turns for implementation (default: 30)")
     .option("--base-branch <branch>", "Base branch for PRs (default: main)")
     .option("--pr-labels <labels>", "Comma-separated PR labels (default: agent,triage,needs-review)")
     .option("--dry-run", "Analyze only, do not create issues or PRs", false)
+    .option(
+      "--stage",
+      "Run normally, but preview the issues, comments and PR instead of filing them; stops before any code is pushed",
+      false,
+    )
     .option(
       "--review-mode <mode>",
       "PR merge behavior: auto (merge when CI passes) | review (human approval, default)",
@@ -160,19 +156,12 @@ export function registerTriageCommand(program: Command): Command {
     )
     .option("--no-novelty-mode", "Disable novelty mode (allow +1 on existing issues)")
     .option("--issue-override <issue>", "Work on a specific existing issue")
-    .option("--additional-instructions <text>", "Extra instructions for the Claude agent")
-    .option("--service-map-path <path>", "Path to service map YAML (default: .github/service-map.yml)")
+    .option("--additional-instructions <text>", "Extra instructions for the coding agent")
     .option("--repository <owner/repo>", "Repository (auto-detected from git remote)")
-    .option("--linear-team-id <id>", "Linear team ID")
-    .option("--linear-bug-label-id <id>", "Linear bug label ID")
-    .option("--linear-triage-label-id <id>", "Linear triage label ID")
     .option(
       "--issue-labels <labels>",
       "Comma-separated extra labels applied to every agent-created issue (e.g. agent UUID for Linear, 'agent' for GitHub Issues)",
     )
-    .option("--linear-state-backlog <name>", "Linear backlog state name")
-    .option("--linear-state-in-progress <name>", "Linear in-progress state name")
-    .option("--linear-state-peer-review <name>", "Linear peer-review state name")
     .option("--log-file <path>", "Path to JSON log file (use with --observability-provider file)")
     .option("--dd-site <site>", "Datadog site (default: datadoghq.com)")
     .option("--sentry-org <org>", "Sentry organization slug")
@@ -192,7 +181,6 @@ export function registerTriageCommand(program: Command): Command {
     .option("--axiom-org-id <id>", "Axiom org ID (required for multi-org Axiom accounts)")
     .option("--betterstack-source-id <id>", "Better Stack log source ID (used to auto-discover ClickHouse table)")
     .option("--betterstack-table-name <name>", 'Better Stack ClickHouse table name, e.g. "t273774.my_source"')
-    .option("--gitlab-base-url <url>", "GitLab base URL (default: https://gitlab.com)")
     .option("--json", "Output results as JSON", false)
     .option("--stream", "Stream NDJSON events to stdout (for Studio / automation)", false)
     .option(
@@ -201,10 +189,6 @@ export function registerTriageCommand(program: Command): Command {
       false,
     )
     .option("--bell", "Ring terminal bell on completion", false)
-    .option("--cache-dir <path>", "Step cache directory (default: .sweny/cache)")
-    .option("--cache-ttl <seconds>", "Cache TTL in seconds, 1 to 31536000 (default: 86400)")
-    .option("--no-cache", "Disable step cache")
-    .option("--output-dir <path>", "Output directory for file providers (default: .sweny/output)")
     .option(
       "--workspace-tools <tools>",
       "Comma-separated workspace tool integrations to enable (slack, notion, pagerduty, monday)",
@@ -214,6 +198,7 @@ export function registerTriageCommand(program: Command): Command {
       "--file-root [dir]",
       "Sandbox file: Sources to this directory tree (defaults to the working directory when the flag is given without a value)",
     );
+  return registerDeprecatedFlags(cmd);
 }
 
 export function parseCliInputs(options: Record<string, unknown>, fileConfig: FileConfig = {}): CliConfig {
@@ -255,10 +240,11 @@ export function parseCliInputs(options: Record<string, unknown>, fileConfig: Fil
     anthropicApiKey: env.ANTHROPIC_API_KEY || "",
     anthropicAuthToken: env.ANTHROPIC_AUTH_TOKEN || "",
     claudeOauthToken: env.CLAUDE_CODE_OAUTH_TOKEN || "",
-    // Non-secret config: env or .sweny config file (mirrors gitlabBaseUrl)
+    // Non-secret config: env or .sweny config file
     anthropicBaseUrl: env.ANTHROPIC_BASE_URL || f("anthropic-base-url") || "",
     swenyAuth: normalizeSwenyAuth(env.SWENY_AUTH || f("sweny-auth")),
     openaiApiKey: env.OPENAI_API_KEY || "",
+    codexApiKey: env.CODEX_API_KEY || env.CODEX_ACCESS_TOKEN || "",
     geminiApiKey: env.GEMINI_API_KEY || env.GOOGLE_API_KEY || "",
 
     observabilityProviders: obsProviders,
@@ -266,17 +252,6 @@ export function parseCliInputs(options: Record<string, unknown>, fileConfig: Fil
 
     issueTrackerProvider: (options.issueTrackerProvider as string) || f("issue-tracker-provider") || "github-issues",
     linearApiKey: env.LINEAR_API_KEY || "",
-    linearTeamId: (options.linearTeamId as string) || env.LINEAR_TEAM_ID || f("linear-team-id") || "",
-    linearBugLabelId: (options.linearBugLabelId as string) || env.LINEAR_BUG_LABEL_ID || f("linear-bug-label-id") || "",
-    linearTriageLabelId:
-      (options.linearTriageLabelId as string) || env.LINEAR_TRIAGE_LABEL_ID || f("linear-triage-label-id") || "",
-
-    linearStateBacklog:
-      (options.linearStateBacklog as string) || env.LINEAR_STATE_BACKLOG || f("linear-state-backlog") || "",
-    linearStateInProgress:
-      (options.linearStateInProgress as string) || env.LINEAR_STATE_IN_PROGRESS || f("linear-state-in-progress") || "",
-    linearStatePeerReview:
-      (options.linearStatePeerReview as string) || env.LINEAR_STATE_PEER_REVIEW || f("linear-state-peer-review") || "",
 
     timeRange: (options.timeRange as string) || f("time-range") || "24h",
     severityFocus: (options.severityFocus as string) || f("severity-focus") || "errors",
@@ -301,7 +276,6 @@ export function parseCliInputs(options: Record<string, unknown>, fileConfig: Fil
     issueOverride: (options.issueOverride as string) || "",
     additionalInstructions: (options.additionalInstructions as string) || "",
 
-    serviceMapPath: (options.serviceMapPath as string) || f("service-map-path") || ".github/service-map.yml",
     githubToken: env.GITHUB_TOKEN || "",
     botToken: env.BOT_TOKEN || "",
 
@@ -310,7 +284,7 @@ export function parseCliInputs(options: Record<string, unknown>, fileConfig: Fil
       const fromFile = f("cloud-token") || "";
       if (!fromEnv && fromFile) {
         console.warn(
-          "\x1b[33m⚠ cloud-token is set in .sweny.yml — consider using SWENY_CLOUD_TOKEN env var instead to avoid accidental commits.\x1b[0m",
+          "\x1b[33m⚠ cloud-token is set in .sweny.yml - consider using SWENY_CLOUD_TOKEN env var instead to avoid accidental commits.\x1b[0m",
         );
       }
       return fromEnv || fromFile;
@@ -325,8 +299,6 @@ export function parseCliInputs(options: Record<string, unknown>, fileConfig: Fil
 
     gitlabToken: env.GITLAB_TOKEN || "",
     gitlabProjectId: env.GITLAB_PROJECT_ID || "",
-    gitlabBaseUrl:
-      (options.gitlabBaseUrl as string) || env.GITLAB_BASE_URL || f("gitlab-base-url") || "https://gitlab.com",
 
     notificationProvider: (options.notificationProvider as string) || f("notification-provider") || "console",
     // Secrets: env only
@@ -344,12 +316,6 @@ export function parseCliInputs(options: Record<string, unknown>, fileConfig: Fil
     stream: Boolean(options.stream),
     verbose: Boolean(options.verbose),
     bell: Boolean(options.bell),
-
-    cacheDir: (options.cacheDir as string) || env.SWENY_CACHE_DIR || f("cache-dir") || ".sweny/cache",
-    cacheTtl: parsePositiveInt(options.cacheTtl ?? f("cache-ttl"), 86400),
-    noCache: options.cache === false,
-
-    outputDir: (options.outputDir as string) || env.SWENY_OUTPUT_DIR || f("output-dir") || ".sweny/output",
 
     mcpServers: parseMcpServers(env.SWENY_MCP_SERVERS || f("mcp-servers-json") || ""),
 
@@ -409,22 +375,27 @@ export function validateInputs(config: CliConfig): string[] {
     case "claude":
       if (!config.anthropicApiKey && !config.claudeOauthToken) {
         errors.push(
-          "Missing: ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN — get a key at https://console.anthropic.com",
+          "Missing: ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN - get a key at https://console.anthropic.com",
         );
       }
       break;
     case "codex":
-      if (!config.openaiApiKey) {
-        errors.push("Missing: OPENAI_API_KEY — get a key at https://platform.openai.com/api-keys");
+      // codex exec authenticates with CODEX_API_KEY (OPENAI_API_KEY is mapped
+      // to it) or a stored `codex login` under CODEX_HOME.
+      if (!config.openaiApiKey && !config.codexApiKey && !hasCodexLogin(process.env)) {
+        errors.push("Missing: CODEX_API_KEY or OPENAI_API_KEY, or a Codex login (`codex login`), for --agent codex");
       }
       break;
-    case "gemini":
-      if (!config.geminiApiKey) {
-        errors.push("Missing: GEMINI_API_KEY or GOOGLE_API_KEY — get a key at https://aistudio.google.com/app/apikey");
-      }
+    case "pi":
+      // pi takes any provider's key, or none (a local model in models.json), so
+      // there is no single credential to check here; pi reports its own auth error.
       break;
     default:
-      errors.push(`Unsupported coding agent provider: ${config.codingAgentProvider} (use claude, codex, or gemini)`);
+      // An ACP agent (`acp:<command>`, #416) brings its own auth; it says so itself when it is missing.
+      if (parseAcpAgent(config.codingAgentProvider) !== undefined) break;
+      // Honest --agent (#330): only agents with an adapter are accepted.
+      // Anything else would silently run a different agent under that name.
+      errors.push(unsupportedAgentError(config.codingAgentProvider));
   }
 
   // Repository required unless all providers are file-based
@@ -440,16 +411,16 @@ export function validateInputs(config: CliConfig): string[] {
       case "datadog":
         if (!creds.apiKey)
           errors.push(
-            "Missing: DD_API_KEY — find API keys at https://app.datadoghq.com/organization-settings/api-keys",
+            "Missing: DD_API_KEY - find API keys at https://app.datadoghq.com/organization-settings/api-keys",
           );
         if (!creds.appKey)
           errors.push(
-            "Missing: DD_APP_KEY — find application keys at https://app.datadoghq.com/organization-settings/application-keys",
+            "Missing: DD_APP_KEY - find application keys at https://app.datadoghq.com/organization-settings/application-keys",
           );
         break;
       case "sentry":
         if (!creds.authToken)
-          errors.push("Missing: SENTRY_AUTH_TOKEN — create a token at https://sentry.io/settings/auth-tokens/");
+          errors.push("Missing: SENTRY_AUTH_TOKEN - create a token at https://sentry.io/settings/auth-tokens/");
         if (!creds.organization) errors.push("Missing: --sentry-org is required for sentry provider");
         if (!creds.project) errors.push("Missing: --sentry-project is required for sentry provider");
         break;
@@ -508,34 +479,34 @@ export function validateInputs(config: CliConfig): string[] {
           );
         break;
       case "vercel":
-        if (!creds.token) errors.push("Missing: VERCEL_TOKEN — create a token at https://vercel.com/account/tokens");
-        if (!creds.projectId) errors.push("Missing: VERCEL_PROJECT_ID — find it in your Vercel project settings");
+        if (!creds.token) errors.push("Missing: VERCEL_TOKEN - create a token at https://vercel.com/account/tokens");
+        if (!creds.projectId) errors.push("Missing: VERCEL_PROJECT_ID - find it in your Vercel project settings");
         break;
       case "supabase":
         if (!creds.managementApiKey)
           errors.push(
-            "Missing: SUPABASE_MANAGEMENT_KEY — create a token at https://supabase.com/dashboard/account/tokens",
+            "Missing: SUPABASE_MANAGEMENT_KEY - create a token at https://supabase.com/dashboard/account/tokens",
           );
         if (!creds.projectRef)
-          errors.push("Missing: SUPABASE_PROJECT_REF — find it in your Supabase project settings > General");
+          errors.push("Missing: SUPABASE_PROJECT_REF - find it in your Supabase project settings > General");
         break;
       case "netlify":
         if (!creds.token)
           errors.push(
-            "Missing: NETLIFY_TOKEN — create a token at https://app.netlify.com/user/applications#personal-access-tokens",
+            "Missing: NETLIFY_TOKEN - create a token at https://app.netlify.com/user/applications#personal-access-tokens",
           );
-        if (!creds.siteId) errors.push("Missing: NETLIFY_SITE_ID — find it in Site Settings > General > Site details");
+        if (!creds.siteId) errors.push("Missing: NETLIFY_SITE_ID - find it in Site Settings > General > Site details");
         break;
       case "fly":
         if (!creds.token)
-          errors.push("Missing: FLY_TOKEN — create a token at https://fly.io/user/personal_access_tokens");
-        if (!creds.appName) errors.push("Missing: FLY_APP_NAME — the name of your Fly.io application");
+          errors.push("Missing: FLY_TOKEN - create a token at https://fly.io/user/personal_access_tokens");
+        if (!creds.appName) errors.push("Missing: FLY_APP_NAME - the name of your Fly.io application");
         break;
       case "render":
         if (!creds.apiKey)
-          errors.push("Missing: RENDER_API_KEY — create an API key at https://dashboard.render.com/u/settings");
+          errors.push("Missing: RENDER_API_KEY - create an API key at https://dashboard.render.com/u/settings");
         if (!creds.serviceId)
-          errors.push("Missing: RENDER_SERVICE_ID — find it in your service's Settings page (srv-...)");
+          errors.push("Missing: RENDER_SERVICE_ID - find it in your service's Settings page (srv-...)");
         break;
       default:
         errors.push(
@@ -548,19 +519,15 @@ export function validateInputs(config: CliConfig): string[] {
   switch (config.issueTrackerProvider) {
     case "linear":
       if (!config.linearApiKey)
-        errors.push("Missing: LINEAR_API_KEY — find API keys at https://linear.app/settings/api");
-      if (!config.linearTeamId)
-        errors.push(
-          "Missing: LINEAR_TEAM_ID — find it in Linear > Settings > Workspace > Teams > [your team] > copy the ID from the URL",
-        );
+        errors.push("Missing: LINEAR_API_KEY - find API keys at https://linear.app/settings/api");
       break;
     case "jira":
       if (!config.jiraBaseUrl)
-        errors.push("Missing: JIRA_BASE_URL — set to your Atlassian domain, e.g. https://your-org.atlassian.net");
-      if (!config.jiraEmail) errors.push("Missing: JIRA_EMAIL — your Atlassian account email address");
+        errors.push("Missing: JIRA_BASE_URL - set to your Atlassian domain, e.g. https://your-org.atlassian.net");
+      if (!config.jiraEmail) errors.push("Missing: JIRA_EMAIL - your Atlassian account email address");
       if (!config.jiraApiToken)
         errors.push(
-          "Missing: JIRA_API_TOKEN — create a token at https://id.atlassian.com/manage-profile/security/api-tokens",
+          "Missing: JIRA_API_TOKEN - create a token at https://id.atlassian.com/manage-profile/security/api-tokens",
         );
       break;
     case "github-issues":
@@ -577,16 +544,16 @@ export function validateInputs(config: CliConfig): string[] {
   switch (config.sourceControlProvider) {
     case "github":
       if (!config.githubToken && !config.botToken)
-        errors.push("Missing: GITHUB_TOKEN — create a Personal Access Token at https://github.com/settings/tokens");
+        errors.push("Missing: GITHUB_TOKEN - create a Personal Access Token at https://github.com/settings/tokens");
       break;
     case "gitlab":
       if (!config.gitlabToken)
         errors.push(
-          "Missing: GITLAB_TOKEN — create a Personal Access Token at https://gitlab.com/-/user_settings/personal_access_tokens (api + read_repository + write_repository scopes)",
+          "Missing: GITLAB_TOKEN - create a Personal Access Token at https://gitlab.com/-/user_settings/personal_access_tokens (api + read_repository + write_repository scopes)",
         );
       if (!config.gitlabProjectId)
         errors.push(
-          "Missing: GITLAB_PROJECT_ID — find it in GitLab > [your project] > Settings > General (numeric ID at the top)",
+          "Missing: GITLAB_PROJECT_ID - find it in GitLab > [your project] > Settings > General (numeric ID at the top)",
         );
       break;
     case "file":
@@ -644,9 +611,6 @@ export function validateInputs(config: CliConfig): string[] {
   // bounds check let junk through).
   validateIntegerBound(errors, "--max-investigate-turns", config.maxInvestigateTurns, 1, 500);
   validateIntegerBound(errors, "--max-implement-turns", config.maxImplementTurns, 1, 500);
-  // cacheTtl is parsed with parsePositiveInt (junk → NaN); bound it so a
-  // malformed --cache-ttl / cache-ttl: surfaces a field error instead of NaN.
-  validateIntegerBound(errors, "--cache-ttl", config.cacheTtl, 1, 31_536_000);
 
   return errors;
 }
@@ -687,12 +651,10 @@ export function normalizeSwenyAuth(raw: unknown): "auto" | "api-key" | "oauth" {
  * `0` and breaking downstream invariants.
  *
  * Why zero is rejected: every current caller (max-investigate-turns,
- * max-implement-turns, cache-ttl) uses the result as a positive count or
- * timeout. There is no "zero means disabled" semantics anywhere — a
- * cache-ttl of 0 wouldn't disable cache, it would expire entries
- * immediately, which is broken. If a future flag wants "0 = disabled",
- * use a sibling helper (parseNonNegativeInt) rather than weakening this
- * one's contract.
+ * max-implement-turns) uses the result as a positive turn count. There is
+ * no "zero means disabled" semantics anywhere. If a future flag wants
+ * "0 = disabled", use a sibling helper (parseNonNegativeInt) rather than
+ * weakening this one's contract.
  */
 export function parsePositiveInt(raw: unknown, fallback: number): number {
   if (raw === undefined || raw === null || raw === "") return fallback;
@@ -708,26 +670,6 @@ export function parsePositiveInt(raw: unknown, fallback: number): number {
   if (!Number.isFinite(parsed)) return Number.NaN;
   const truncated = Math.trunc(parsed);
   return truncated >= 1 ? truncated : Number.NaN;
-}
-
-const DEFAULT_SERVICE_MAP_PATH = ".github/service-map.yml";
-
-/**
- * Returns non-fatal warnings about the configuration.
- * These are surfaced before the spinner starts but do not abort the run.
- */
-export function validateWarnings(config: Pick<CliConfig, "serviceMapPath">): string[] {
-  const warnings: string[] = [];
-
-  // Warn when an explicitly configured serviceMapPath doesn't exist on disk.
-  // We skip the default path to avoid noise for users who never set it up.
-  if (config.serviceMapPath && config.serviceMapPath !== DEFAULT_SERVICE_MAP_PATH) {
-    if (!fs.existsSync(config.serviceMapPath)) {
-      warnings.push(`Service map file not found: "${config.serviceMapPath}". Cross-repo routing will be disabled.`);
-    }
-  }
-
-  return warnings;
 }
 
 function parseObservabilityCredentials(
@@ -863,21 +805,21 @@ function parseObservabilityCredentials(
 }
 
 export function registerImplementCommand(program: Command): Command {
-  return program
+  const cmd = program
     .command("implement <issueId>")
     .description("Implement a fix for a specific issue and open a PR")
-    .option("--agent <provider>", "Coding agent: claude (default), codex, gemini")
+    .option(
+      "--agent <provider>",
+      "Coding agent: claude (default), codex, pi (experimental), or acp:<command> for any ACP agent (experimental)",
+    )
     .option("--coding-agent-provider <provider>", "Coding agent provider (alias for --agent)")
     .option("--issue-tracker-provider <provider>", "Issue tracker (linear|jira|github-issues|file)")
     .option("--source-control-provider <provider>", "Source control (github|gitlab|file)")
-    .option("--dry-run", "Skip creating PR — report only", false)
+    .option("--dry-run", "Skip creating PR - report only", false)
+    .option("--stage", "Run normally, but preview the PR and issue comment instead of writing them", false)
     .option("--max-implement-turns <n>", "Max coding agent turns (default: 40)")
     .option("--base-branch <branch>", "Base branch for PRs (default: main)")
     .option("--repository <owner/repo>", "Repository (auto-detected from git remote)")
-    .option("--linear-team-id <id>", "Linear team ID")
-    .option("--linear-state-in-progress <name>", "Linear in-progress state name")
-    .option("--linear-state-peer-review <name>", "Linear peer-review state name")
-    .option("--output-dir <path>", "Output directory for file providers (default: .sweny/output)")
     .option(
       "--workspace-tools <tools>",
       "Comma-separated workspace tool integrations to enable (slack, notion, pagerduty, monday)",
@@ -899,6 +841,7 @@ export function registerImplementCommand(program: Command): Command {
       "--file-root [dir]",
       "Sandbox file: Sources to this directory tree (defaults to the working directory when the flag is given without a value)",
     );
+  return registerDeprecatedFlags(cmd);
 }
 
 /**
@@ -927,7 +870,10 @@ function parseMcpServers(json: string): Record<string, McpServerConfig> {
 
 function detectRepository(): string {
   try {
-    const remote = execSync("git remote get-url origin", { encoding: "utf-8" }).trim();
+    const remote = execSync("git remote get-url origin", {
+      encoding: "utf-8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
     const match = remote.match(/[:/]([^/]+\/[^/.]+?)(?:\.git)?$/);
     return match?.[1] ?? "";
   } catch {

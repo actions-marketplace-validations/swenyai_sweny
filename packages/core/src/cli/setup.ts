@@ -26,17 +26,17 @@ const SIGNAL_LABELS: LabelDef[] = [
   {
     name: "agent-needs-input",
     color: "CA8A04",
-    description: "Agent hit a decision point — needs human clarification before it can proceed",
+    description: "Agent hit a decision point - needs human clarification before it can proceed",
   },
   {
     name: "agent-error",
     color: "B91C1C",
-    description: "Unexpected technical failure during agent execution — needs human investigation",
+    description: "Unexpected technical failure during agent execution - needs human investigation",
   },
   {
     name: "human-only",
     color: "6B7280",
-    description: "Guard rail — automation must not touch this issue or PR",
+    description: "Guard rail - automation must not touch this issue or PR",
   },
   {
     name: "needs-review",
@@ -67,7 +67,7 @@ const WORK_TYPE_LABELS: LabelDef[] = [
   {
     name: "research",
     color: "D97706",
-    description: "Spike, investigation, or report by the agent — exploratory work without a direct code change",
+    description: "Spike, investigation, or report by the agent - exploratory work without a direct code change",
     isWorkType: true,
   },
   {
@@ -79,7 +79,7 @@ const WORK_TYPE_LABELS: LabelDef[] = [
   {
     name: "spec",
     color: "BE185D",
-    description: "Spec generation — agent converted non-technical input into a structured spec",
+    description: "Spec generation - agent converted non-technical input into a structured spec",
     isWorkType: true,
   },
   {
@@ -93,7 +93,7 @@ const WORK_TYPE_LABELS: LabelDef[] = [
 const AGENT_PARENT: LabelDef = {
   name: "agent",
   color: "7C3AED",
-  description: "Parent group — marks all autonomous agent work",
+  description: "Parent group - marks all autonomous agent work",
 };
 
 const BUG_LABEL: LabelDef = {
@@ -212,25 +212,17 @@ export async function setupLinear(apiKey: string, teamId: string): Promise<void>
   const bugId = bugLabel.id;
 
   // ── Print config snippet ─────────────────────────────────────────────────
-  const triageId = workTypeIds["triage"] ?? byName.get("triage")?.id ?? "";
-
   console.log(`
 ${chalk.bold("  Done.")} ${created.length} created, ${skipped.length} already existed.
 
 ${chalk.bold("  Add these to your .sweny.yml:")}
 
 ${chalk.cyan(`  issue-tracker-provider: linear
-  linear-team-id: ${teamId}
-  linear-triage-label-id: ${triageId}
-  linear-bug-label-id: ${bugId}
   issue-labels: ${agentLabel.id}`)}
 
 ${chalk.bold("  Or as environment variables / GitHub Actions secrets:")}
 
-${chalk.cyan(`  LINEAR_TEAM_ID=${teamId}
-  LINEAR_TRIAGE_LABEL_ID=${triageId}
-  LINEAR_BUG_LABEL_ID=${bugId}
-  SWENY_ISSUE_LABELS=${agentLabel.id}`)}
+${chalk.cyan(`  SWENY_ISSUE_LABELS=${agentLabel.id}`)}
 
 ${chalk.dim("  Full label inventory:")}
 ${chalk.dim(`  agent               ${agentLabel.id}`)}
@@ -316,7 +308,7 @@ ${chalk.cyan(`  source-control-provider: github
   pr-labels: agent,triage,needs-review
   issue-labels: agent`)}
 
-${chalk.dim("  GitHub labels are referenced by name — no UUIDs needed.")}
+${chalk.dim("  GitHub labels are referenced by name - no UUIDs needed.")}
 `);
 }
 

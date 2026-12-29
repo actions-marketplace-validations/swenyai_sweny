@@ -2,6 +2,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createRequire } from "node:module";
+import { workspaceRoot, writeFileNoFollow } from "../safe-file.js";
 import { Command } from "commander";
 
 const _require = createRequire(import.meta.url);
@@ -11,16 +12,31 @@ import chalk from "chalk";
 import { execute } from "../executor.js";
 import type { ExecuteOptions } from "../executor.js";
 import { triageWorkflow, implementWorkflow, seedContentWorkflow } from "../workflows/index.js";
-import type { ExecutionEvent, NodeResult, Workflow, McpServerConfig, Observer } from "../types.js";
+import type {
+  ExecutionEvent,
+  ExecutionTrace,
+  NodeResult,
+  Workflow,
+  McpServerConfig,
+  Observer,
+  Skill,
+} from "../types.js";
 import { consoleLogger } from "../types.js";
-import { ClaudeClient } from "../claude.js";
-import { createSkillMap, validateWorkflowSkills } from "../skills/index.js";
+import { createHarness } from "../harness/index.js";
+import { bindBuiltinWorkflow } from "./builtin-workflows.js";
+import { isSupportedAgent, unsupportedAgentError } from "../harness/agents.js";
+import { resolveHarnessPolicy } from "../harness/policy.js";
+import type { AgentHarness, ClaudeCodeHarnessOptions, CodexHarnessOptions } from "../harness/index.js";
+import { builtinSkills, createSkillMap, validateWorkflowSkills } from "../skills/index.js";
+import { formatMissingSkillLines, skillEnvWarnings } from "./skill-env.js";
 import { configuredSkills, configuredSkillsWithDiagnostics } from "../skills/custom-loader.js";
 import { buildAutoMcpServers, buildSkillMcpServers, buildProviderContext } from "../mcp.js";
 import { loadAdditionalContext } from "../templates.js";
 import type { McpAutoConfig } from "../types.js";
 import { loadAndValidateWorkflow } from "../loader.js";
+import { upgradeWorkflowFile } from "./workflow-upgrade.js";
 import { validateRuntimeInput } from "../inputs.js";
+import { mergeDryRunIntoInput, parseInputFlag, parseRunBudgetFlags, parseSpendFlags } from "./workflow-input.js";
 
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
@@ -31,17 +47,51 @@ import { runWorkflowDiagram } from "./diagram.js";
 import { DagRenderer } from "./renderer.js";
 import * as readline from "node:readline";
 
-import { loadDotenv, loadConfigFile } from "./config-file.js";
+import { loadDotenv, loadConfigFile, applyAgentFileConfig, operatorDeciderConfig } from "./config-file.js";
 import { buildCredentialMap } from "./credentials.js";
-import { runNew } from "./new.js";
-import { runE2eRun } from "./e2e.js";
+import { nonInteractiveUsage, runNew } from "./new.js";
+import {
+  formatFinalMarkdown,
+  formatFinalOutput,
+  formatSavedOutputLine,
+  resolveFinalOutput,
+  shouldPrintFinalOutput,
+  writeFinalOutput,
+} from "./final-output.js";
+import { buildRunRecord, createNodeTimer, historyDisabled, newRunId, recordRun } from "./run-history.js";
+import { registerRunsCommand } from "./runs.js";
+import { formatSinceLast, formatSinceLastMarkdown, recordRunAnswers, type SinceLast } from "./run-answers.js";
+import { registerTryCommand } from "./try.js";
+import { JournalLockedError, JournalMismatchError, RunJournal, runSecretValues } from "../journal.js";
+import { createJournalChildHost, createMemoryChildHost } from "../child-host.js";
+import {
+  journalDisabled,
+  prepareResume,
+  RESUME_SHARED_RUN_FLAGS,
+  WORKFLOW_RESUME_OPTIONS,
+  type ResumeContext,
+} from "./resume.js";
+import { runE2eRun, runWithWallClockBudget, DEFAULT_WORKFLOW_TIMEOUT_MS } from "./e2e.js";
 import { createVerboseToolObserver } from "./verbose-observer.js";
+import { createStreamObserver } from "./stream-observer.js";
+import {
+  createRunLogger,
+  summarizeRun,
+  writeStepSummary,
+  WORKFLOW_RUN_DESCRIPTION,
+  WORKFLOW_RUN_OPTIONS,
+} from "./run-output.js";
+import { writeRunComment } from "./comment-output.js";
+import { writeReceipt } from "./ticket.js";
+import { writeWhatNext } from "./first-success.js";
+import { createNodeProgress, toolCallsText } from "./progress.js";
+import { applyNoColor, createPaint } from "./style.js";
+import { colorEnabled, glyphsFor, richOutput, spinnerFramesFor, supportsUnicode } from "./terminal.js";
 import {
   registerTriageCommand,
   registerImplementCommand,
   parseCliInputs,
   validateInputs,
-  validateWarnings,
   parsePositiveInt,
 } from "./config.js";
 import type { CliConfig } from "./config.js";
@@ -54,12 +104,12 @@ import {
   formatStepLine,
   formatDagResultHuman,
   formatDagResultMarkdown,
-  formatResultJson,
+  writeResultJson,
   formatValidationErrors,
   formatCrashError,
   formatCheckResults,
 } from "./output.js";
-import { checkProviderConnectivity } from "./check.js";
+import { discoverWorkflowSkillIds, runCheck } from "./check.js";
 import { registerSetupCommand } from "./setup.js";
 import { registerPublishCommand } from "./publish.js";
 import { registerSkillCommand } from "./skill.js";
@@ -68,16 +118,21 @@ import { beginCloudLifecycle, finishCloudLifecycle, createCloudStreamObserver } 
 import { runUpgrade, fetchLatestFromNpm } from "./upgrade.js";
 import { maybeNudge, defaultCachePath } from "./version-check.js";
 import { spawnSync } from "node:child_process";
+import { trustedEnvValue } from "../startup-env.js";
 
-// ── Stream observer (NDJSON) ────────────────────────────────────────
-/**
- * Create an observer that writes NDJSON ExecutionEvents to stdout.
- * Studio and other consumers parse these line-by-line.
- */
-function createStreamObserver(): Observer {
-  return (event: ExecutionEvent) => {
-    process.stdout.write(JSON.stringify(event) + "\n");
-  };
+/** GITHUB_STEP_SUMMARY as the operator set it: never a value a workspace `.env` introduced. */
+function stepSummaryPath(): string | undefined {
+  return trustedEnvValue(process.env, "GITHUB_STEP_SUMMARY") || undefined;
+}
+
+/** Append to GITHUB_STEP_SUMMARY without following a link (the path may sit in the workspace). */
+function appendStepSummary(file: string, md: string): void {
+  writeFileNoFollow(file, md, { ...workspaceRoot(file), append: true, mkdirs: false, mode: 0o644 });
+}
+
+/** Secret values a run can see, for redacting everything that prints node output. */
+function outputSecrets(skills?: Map<string, Skill>): string[] {
+  return runSecretValues([...(skills?.values() ?? []), ...builtinSkills], process.env);
 }
 
 // Verbose tool-detail observer lives in ./verbose-observer.ts so tests can
@@ -94,22 +149,42 @@ function composeObservers(...observers: (Observer | undefined)[]): Observer | un
 }
 
 // Auto-load .env before Commander parses (so env vars are available for defaults)
-loadDotenv();
+// `sweny try` (#475) reads no .env and no config: it is a recording replay with no credentials.
+if (process.argv[2] !== "try") {
+  loadDotenv();
+  // Agent sandbox / env-passthrough keys from .sweny.yml -> SWENY_* env (#360).
+  applyAgentFileConfig(loadConfigFile());
+}
+
+// NO_COLOR (https://no-color.org) turns off every color, including direct chalk calls.
+applyNoColor();
 
 const program = new Command()
   .name("sweny")
-  .description("SWEny CLI \u2014 autonomous engineering workflows")
+  .description("Workflows for coding agents. One set of rules, a receipt for every run.")
   .version(version);
 
 // ── sweny new ─────────────────────────────────────────────────────────
 program
   .command("new [id]")
   .description(
-    "Create a new workflow. With no id, opens the interactive picker. With an id, installs that workflow from the marketplace (swenyai/workflows).",
+    "Create a new workflow. With no id, opens the interactive picker. With an id, uses that built-in template.",
   )
-  .action(async (id: string | undefined) => {
-    await runNew(id ? { marketplaceId: id } : undefined);
+  .option("--template <id>", "Use a built-in template without the picker")
+  .option("-y, --yes", "Skip every prompt (never overwrites existing files)")
+  .option("--no-ci", "Do not write a pack's GitHub Actions trigger to .github/workflows/")
+  .action(async (id: string | undefined, options: { template?: string; yes?: boolean; ci?: boolean }) => {
+    // Prompts need a terminal. Without one (CI, pipes), a prompt never
+    // settles, so print usage and exit 2 instead of hanging.
+    if (!options.yes && !process.stdin.isTTY) {
+      console.error(nonInteractiveUsage());
+      process.exit(2);
+    }
+    await runNew({ marketplaceId: id, template: options.template, yes: options.yes, ci: options.ci });
   });
+
+// ── sweny try ─────────────────────────────────────────────────────────
+registerTryCommand(program);
 
 // ── sweny check ───────────────────────────────────────────────────────
 program
@@ -118,16 +193,16 @@ program
   .action(async () => {
     const fileConfig = loadConfigFile();
     const config = parseCliInputs({}, fileConfig);
-    const errors = validateInputs(config);
-    if (errors.length > 0) {
-      console.error(formatValidationErrors(errors));
-      process.exit(1);
-    }
+    const workflows = discoverWorkflowSkillIds(process.cwd());
+    const scope = workflows.found ? workflows.skillIds : undefined;
     console.log(chalk.dim("\n  Checking provider connectivity…\n"));
-    const results = await checkProviderConnectivity(config);
-    console.log(formatCheckResults(results));
-    const hasFailure = results.some((r) => r.status === "fail");
-    process.exit(hasFailure ? 1 : 0);
+    // #532: the agent's diagnosis always renders, even when its run gate fails.
+    const report = await runCheck(config, { scope });
+    console.log(
+      formatCheckResults(report.results, { color: colorEnabled(process.stdout), unicode: supportsUnicode() }),
+    );
+    if (report.errors.length > 0) console.error(formatValidationErrors(report.errors));
+    process.exit(report.failed ? 1 : 0);
   });
 
 registerSetupCommand(program);
@@ -203,6 +278,49 @@ async function resolveRulesAndContext(config: CliConfig): Promise<{
   };
 }
 
+/**
+ * Build the harness for `--agent` (#331) and preflight it before any node
+ * runs (#339): the adapter checks its own install and login, so a missing
+ * CLI or a missing login fails fast with the fix, naming the agent.
+ */
+async function harnessFor(
+  agent: string,
+  opts: ClaudeCodeHarnessOptions & CodexHarnessOptions,
+  harnessPolicy?: string,
+): Promise<AgentHarness> {
+  if (!isSupportedAgent(agent)) {
+    console.error(chalk.red(`\n  ${unsupportedAgentError(agent)}\n`));
+    process.exit(1);
+  }
+  const harness = createHarness(agent, {
+    ...opts,
+    policy: resolveHarnessPolicy(process.env, harnessPolicy, opts.logger),
+  });
+  const pre = await harness.preflight();
+  if (!pre.ok) {
+    console.error(chalk.red(`\n  ${pre.reason}\n`));
+    process.exit(1);
+  }
+  return harness;
+}
+
+/**
+ * Bind a built-in workflow to this run's providers (#365) and say which nodes
+ * fall back to their pre-safe-outputs shape, and why.
+ */
+function bindForCli(workflow: Workflow, config: CliConfig): Workflow {
+  const bound = bindBuiltinWorkflow(workflow, {
+    issueTracker: config.issueTrackerProvider,
+    sourceControl: config.sourceControlProvider,
+    observability: config.observabilityProviders,
+    repository: config.repository || undefined,
+    userMcpServers: Object.keys(config.mcpServers),
+    workspaceTools: config.workspaceTools,
+  });
+  if (!config.json) for (const note of bound.notes) console.error(c.subtle(`  ${workflow.id}: ${note}`));
+  return bound.workflow;
+}
+
 // ── sweny triage ──────────────────────────────────────────────────────
 const triageCmd = registerTriageCommand(program);
 
@@ -218,11 +336,6 @@ triageCmd.action(async (options: Record<string, unknown>) => {
     process.exit(1);
   }
 
-  // Non-fatal warnings (e.g. missing service map file)
-  for (const warning of validateWarnings(config)) {
-    console.warn(chalk.yellow(`  \u26A0  ${warning}`));
-  }
-
   // Banner
   if (!config.json) {
     console.log(formatBanner(config, version));
@@ -236,15 +349,16 @@ triageCmd.action(async (options: Record<string, unknown>) => {
   const skills = createSkillMap(triageSkillDiscovery.skills);
   const mcpAutoConfig = buildMcpAutoConfig(config);
   const mcpServers = buildAutoMcpServers(mcpAutoConfig);
-  const claude = new ClaudeClient({
+  const claude = await harnessFor(config.codingAgentProvider, {
     maxTurns: config.maxInvestigateTurns || 50,
     cwd: process.cwd(),
     logger: consoleLogger,
-    mcpServers,
+    defaultMcpServers: mcpServers,
+    mcpServers: config.mcpServers,
   });
 
   // ── Progress display state ─────────────────────────────────
-  const FRAMES = ["\u280B", "\u2819", "\u2839", "\u2838", "\u283C", "\u2834", "\u2826", "\u2827", "\u2807", "\u280F"];
+  const FRAMES = spinnerFramesFor(supportsUnicode());
   const isTTY = !config.json && (process.stderr.isTTY ?? false);
   const MAX_ACTIVITY = 3;
   let spinnerInterval: ReturnType<typeof setInterval> | undefined;
@@ -267,7 +381,7 @@ triageCmd.action(async (options: Record<string, unknown>) => {
   /** Render the multi-line progress block (spinner + activity lines). */
   function renderProgressBlock() {
     const cols = process.stderr.columns || 80;
-    const frame = chalk.cyan(FRAMES[frameIdx++ % FRAMES.length]);
+    const frame = c.brand(FRAMES[frameIdx++ % FRAMES.length]);
     const counter = c.subtle(`[${stepIndex}/${totalNodes}]`);
     const elapsed = c.subtle(formatElapsed(Date.now() - stepStart));
     const headerLine = `  ${frame} ${counter} ${stepLabel}  ${elapsed}`;
@@ -424,14 +538,18 @@ triageCmd.action(async (options: Record<string, unknown>) => {
   const observer = composeObservers(
     progressObserver,
     config.verbose ? createVerboseToolObserver() : undefined,
-    config.stream ? createStreamObserver() : undefined,
+    config.stream ? createStreamObserver(outputSecrets(skills)) : undefined,
     createCloudStreamObserver(config, cloudHandle),
   );
 
+  // #365: pin safe outputs to the configured tracker and repo; nodes these
+  // providers cannot run read-only or through safe outputs keep their old shape.
+  const triageRun = bindForCli(triageWorkflow, config);
+
   try {
-    const { results, trace } = await execute(triageWorkflow, workflowInput, {
+    const { results, trace } = await execute(triageRun, workflowInput, {
       skills,
-      claude,
+      harness: claude,
       observer,
       logger: consoleLogger,
       cwd: process.cwd(),
@@ -439,25 +557,26 @@ triageCmd.action(async (options: Record<string, unknown>) => {
       fetchAuth: config.fetchAuth,
       offline: config.offline,
       fileRoot: config.fileRoot || undefined,
+      stageOutputs: options.stage === true,
     });
 
     const durationMs = Date.now() - runStart;
 
     // Output
     if (config.json) {
-      console.log(formatResultJson(results));
+      await writeResultJson(results, outputSecrets(skills));
     } else {
       console.log(formatDagResultHuman(results, durationMs, config));
     }
 
     // GitHub Actions step summary
-    if (config.notificationProvider === "github-summary" && process.env.GITHUB_STEP_SUMMARY) {
+    if (config.notificationProvider === "github-summary" && stepSummaryPath()) {
       try {
         const md = formatDagResultMarkdown(results, durationMs, config, {
           workflow: triageWorkflow,
           trace,
         });
-        fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, md);
+        appendStepSummary(stepSummaryPath()!, md);
       } catch (err) {
         // Don't fail the run if the summary file can't be written
         console.error(c.subtle(`  ⚠ could not write GITHUB_STEP_SUMMARY: ${err instanceof Error ? err.message : err}`));
@@ -490,17 +609,33 @@ triageCmd.action(async (options: Record<string, unknown>) => {
     const hasFailed = [...results.values()].some((r) => r.status === "failed");
     process.exit(hasFailed ? 1 : 0);
   } catch (error) {
+    const crashMsg = error instanceof Error ? error.message : "Unknown error";
     if (config.json) {
-      console.log(JSON.stringify({ error: error instanceof Error ? error.message : "Unknown error" }));
+      console.log(JSON.stringify({ error: crashMsg }));
     } else {
       console.error(formatCrashError(error));
     }
 
+    // Finalize the cloud run as failed. execute() threw (including the
+    // RouteEvaluationError the executor raises on route-eval failure), so
+    // the in-try finish never ran and the run would otherwise stay stuck at
+    // "running" forever. No results map exists on this path, so pass an empty
+    // one; the error summary is a short message, never raw agent prose.
+    try {
+      // PRIVACY: pass the raw error, not crashMsg. finishCloudLifecycle reduces it
+      // to error.name + a 200-char message: thrown messages can embed agent/LLM
+      // prose or log text, and the cloud gets metadata only. It also sends at
+      // most one finish per run, so a throw after the in-try finish cannot
+      // overwrite the real result with a second "failed".
+      await finishCloudLifecycle(config, cloudHandle, new Map(), Date.now() - runStart, "failed", error);
+    } catch {
+      // silent — cloud reporting must never block or mask the crash
+    }
+
     // Best-effort GitHub Actions step summary on crash
-    if (config.notificationProvider === "github-summary" && process.env.GITHUB_STEP_SUMMARY) {
+    if (config.notificationProvider === "github-summary" && stepSummaryPath()) {
       try {
-        const msg = error instanceof Error ? error.message : "Unknown error";
-        fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `## ❌ SWEny Triage Crashed\n\n\`\`\`\n${msg}\n\`\`\`\n`);
+        appendStepSummary(stepSummaryPath()!, `## ❌ SWEny Triage Crashed\n\n\`\`\`\n${crashMsg}\n\`\`\`\n`);
       } catch {
         // ignore
       }
@@ -514,7 +649,7 @@ triageCmd.action(async (options: Record<string, unknown>) => {
 });
 
 // ── sweny implement ───────────────────────────────────────────────────
-const implementCmd = registerImplementCommand(program);
+const implementCmd = registerImplementCommand(program).option("--json", "Output result as JSON", false);
 
 implementCmd.action(async (issueId: string, options: Record<string, unknown>) => {
   const fileConfig = loadConfigFile();
@@ -534,11 +669,6 @@ implementCmd.action(async (issueId: string, options: Record<string, unknown>) =>
     maxImplementTurns: parsePositiveInt(options.maxImplementTurns ?? (fileConfig["max-implement-turns"] as string), 40),
     baseBranch: (options.baseBranch as string) || (fileConfig["base-branch"] as string) || "main",
     repository: (options.repository as string) || process.env.GITHUB_REPOSITORY || "",
-    outputDir:
-      (options.outputDir as string) ||
-      process.env.SWENY_OUTPUT_DIR ||
-      (fileConfig["output-dir"] as string) ||
-      ".sweny/output",
   };
 
   // Validate (parity with triage): surface the curated "Missing: ..." errors
@@ -557,11 +687,12 @@ implementCmd.action(async (issueId: string, options: Record<string, unknown>) =>
   const skills = createSkillMap(implementSkillDiscovery.skills);
   const mcpAutoConfig = buildMcpAutoConfig(config);
   const mcpServers = buildAutoMcpServers(mcpAutoConfig);
-  const claude = new ClaudeClient({
+  const claude = await harnessFor(config.codingAgentProvider, {
     maxTurns: config.maxImplementTurns || 40,
     cwd: process.cwd(),
     logger: consoleLogger,
-    mcpServers,
+    defaultMcpServers: mcpServers,
+    mcpServers: config.mcpServers,
   });
 
   console.log(chalk.cyan(`\n  sweny implement ${issueId}\n`));
@@ -572,7 +703,7 @@ implementCmd.action(async (issueId: string, options: Record<string, unknown>) =>
   const implProgressObserver: Observer = (event: ExecutionEvent) => {
     switch (event.type) {
       case "workflow:start":
-        process.stderr.write(`\n  \u25B2 ${chalk.bold(event.workflow)}\n\n`);
+        process.stderr.write(`\n  ${c.brand("\u25B2")} ${chalk.bold(event.workflow)}\n\n`);
         break;
       case "node:enter":
         process.stderr.write(`  ${c.subtle("\u25CB")} ${chalk.dim(event.node)}\u2026\n`);
@@ -632,14 +763,16 @@ implementCmd.action(async (issueId: string, options: Record<string, unknown>) =>
   const observer = composeObservers(
     implProgressObserver,
     config.verbose ? createVerboseToolObserver() : undefined,
-    Boolean(options.stream) ? createStreamObserver() : undefined,
+    Boolean(options.stream) ? createStreamObserver(outputSecrets(skills)) : undefined,
     createCloudStreamObserver(config, implCloudHandle),
   );
 
+  const implementRun = bindForCli(implementWorkflow, config);
+
   try {
-    const { results } = await execute(implementWorkflow, workflowInput, {
+    const { results } = await execute(implementRun, workflowInput, {
       skills,
-      claude,
+      harness: claude,
       observer,
       logger: consoleLogger,
       cwd: process.cwd(),
@@ -647,6 +780,7 @@ implementCmd.action(async (issueId: string, options: Record<string, unknown>) =>
       fetchAuth: config.fetchAuth,
       offline: config.offline,
       fileRoot: config.fileRoot || undefined,
+      stageOutputs: options.stage === true,
     });
 
     const hasFailed = [...results.values()].some((r) => r.status === "failed");
@@ -661,16 +795,21 @@ implementCmd.action(async (issueId: string, options: Record<string, unknown>) =>
       // silent
     }
 
+    if (config.json) {
+      await writeResultJson(results, outputSecrets(skills));
+    }
     if (hasFailed) {
       console.error(chalk.red(`\n  Implement workflow failed\n`));
       process.exit(1);
     }
-    const prResult = results.get("create_pr");
-    const prUrl = prResult?.data?.prUrl as string | undefined;
-    if (prUrl) {
-      console.log(chalk.green(`\n  PR created: ${prUrl}\n`));
-    } else {
-      console.log(chalk.green(`\n  Implement workflow completed\n`));
+    if (!config.json) {
+      const prResult = results.get("create_pr");
+      const prUrl = prResult?.data?.prUrl as string | undefined;
+      if (prUrl) {
+        console.log(chalk.green(`\n  PR created: ${prUrl}\n`));
+      } else {
+        console.log(chalk.green(`\n  Implement workflow completed\n`));
+      }
     }
 
     // Legacy /api/report back-compat — see triage path.
@@ -682,7 +821,20 @@ implementCmd.action(async (issueId: string, options: Record<string, unknown>) =>
 
     process.exit(0);
   } catch (err) {
-    console.error(chalk.red(`\n  Error: ${err instanceof Error ? err.message : String(err)}\n`));
+    console.error(formatCrashError(err));
+    // Finalize the cloud run as failed (covers thrown errors, incl.
+    // RouteEvaluationError). Without this a crashed implement run stays
+    // "running" in cloud forever.
+    try {
+      // PRIVACY: pass the raw error, not crashMsg. finishCloudLifecycle reduces it
+      // to error.name + a 200-char message: thrown messages can embed agent/LLM
+      // prose or log text, and the cloud gets metadata only. It also sends at
+      // most one finish per run, so a throw after the in-try finish cannot
+      // overwrite the real result with a second "failed".
+      await finishCloudLifecycle(config, implCloudHandle, new Map(), Date.now() - implRunStart, "failed", err);
+    } catch {
+      // silent
+    }
     process.exit(1);
   }
 });
@@ -706,6 +858,7 @@ export function loadWorkflowFile(filePath: string, knownSkills?: Set<string>): W
   if (!result.ok) {
     throw new Error(`Invalid workflow file:\n${result.errors.map((e) => `  ${e.message}`).join("\n")}`);
   }
+  for (const w of result.warnings ?? []) console.error(chalk.yellow(`  \u26A0 ${w}`));
   return result.workflow;
 }
 
@@ -715,17 +868,37 @@ export async function workflowRunAction(
     json?: boolean;
     stream?: boolean;
     mermaid?: boolean;
+    commentFile?: string;
     verbose?: boolean;
     timeout?: string;
+    maxSteps?: string;
+    maxTokens?: string;
+    maxCost?: string;
     yes?: boolean;
+    /** False with `--no-decider`. */
+    decider?: boolean;
   },
+  /** Set by `sweny workflow resume` (#363): the journal, run id and original input. */
+  resume?: ResumeContext,
 ): Promise<void> {
+  // Reject junk --timeout/--max-steps up front (both paths) instead of
+  // silently falling back to a default.
+  let budget: ReturnType<typeof parseRunBudgetFlags>;
+  let spendBudget: ReturnType<typeof parseSpendFlags>;
+  try {
+    budget = parseRunBudgetFlags(options.timeout, options.maxSteps, DEFAULT_WORKFLOW_TIMEOUT_MS);
+    spendBudget = parseSpendFlags(options.maxTokens, options.maxCost);
+  } catch (err) {
+    console.error(chalk.red(`\n  ${err instanceof Error ? err.message : String(err)}\n`));
+    process.exit(1);
+  }
+
   // No file given → batch-run the e2e workflows in .sweny/e2e/. This is the
   // home for what used to be `sweny e2e run`; it lists what will run and
   // confirms first (bypass with --yes).
   if (!file) {
     await runE2eRun({
-      timeout: options.timeout ? parseInt(options.timeout, 10) : undefined,
+      timeout: options.timeout === undefined ? undefined : budget.timeoutMs,
       yes: Boolean(options.yes),
     });
     return;
@@ -740,7 +913,9 @@ export async function workflowRunAction(
   for (const w of earlySkillDiscovery.warnings) {
     console.error(chalk.yellow(`  ⚠  ${w.message}`));
   }
-  const knownSkillIds = new Set(earlySkillDiscovery.skills.map((s) => s.id));
+  // A built-in skill with unset env is not "unknown": include every built-in id
+  // so the loader only flags genuine typos; missing env is reported below.
+  const knownSkillIds = new Set([...earlySkillDiscovery.skills.map((s) => s.id), ...builtinSkills.map((s) => s.id)]);
 
   let workflow: Workflow;
   try {
@@ -779,12 +954,10 @@ export async function workflowRunAction(
   // we require at least one configured skill per category.
   const validation = validateWorkflowSkills(workflow, skills, workflow.skills);
   if (validation.errors.length > 0) {
-    console.error(chalk.red(`\n  Workflow cannot run — missing required skills:\n`));
-    for (const err of validation.errors) console.error(chalk.red(`    \u2717 ${err}`));
+    console.error(chalk.red(`\n  Workflow cannot run:\n`));
+    for (const line of formatMissingSkillLines(validation)) console.error(chalk.red(`    \u2717 ${line}`));
 
     const unknown = validation.missing.filter((m) => m.category === "unknown");
-    const envGaps = validation.missing.filter((m) => m.category !== "unknown" && m.missingEnv.length > 0);
-
     if (unknown.length > 0) {
       console.error(
         chalk.dim(
@@ -793,12 +966,6 @@ export async function workflowRunAction(
       );
       for (const m of unknown) {
         console.error(chalk.dim(`    sweny skill new ${m.id}`));
-      }
-    }
-    if (envGaps.length > 0) {
-      console.error(chalk.dim(`\n  These skills are built-in but their env vars aren't set:`));
-      for (const m of envGaps) {
-        console.error(chalk.dim(`    - ${m.id}: ${m.missingEnv.join(", ")}`));
       }
     }
     console.error(chalk.dim(`\n  Run \`sweny skill list\` to see what's available.\n`));
@@ -819,43 +986,66 @@ export async function workflowRunAction(
     userMcpServers: Object.keys(config.mcpServers).length > 0 ? config.mcpServers : undefined,
   });
 
-  const claude = new ClaudeClient({
+  // Raw [info]/[debug] lines are verbose-only; warnings are rendered (#383).
+  const runLogger = createRunLogger({ verbose: Boolean(options.verbose), tty: isTTY });
+
+  // --agent picks the harness (#331): claude (default) or codex.
+  const harnessOptions = {
     maxTurns: config.maxInvestigateTurns || 50,
     cwd: process.cwd(),
-    logger: consoleLogger,
-    mcpServers,
+    logger: runLogger,
+    defaultMcpServers: mcpServers,
+    mcpServers: config.mcpServers,
     model: workflow.model,
-  });
+  };
+  const harnessPolicyFlag = typeof options.harnessPolicy === "string" ? options.harnessPolicy : undefined;
+  const claude = await harnessFor(config.codingAgentProvider, harnessOptions, harnessPolicyFlag);
+  // Map nodes (#575): each child gets a fresh harness of the same agent, options and policy (preflighted above).
+  const childHarness = (): AgentHarness =>
+    createHarness(config.codingAgentProvider, {
+      ...harnessOptions,
+      policy: resolveHarnessPolicy(process.env, harnessPolicyFlag, runLogger),
+    });
 
   // Track per-node entry time to compute elapsed on exit
   const nodeEnterTimes = new Map<string, number>();
+
+  // Node progress (#479): a spinner on the running node when stderr is live,
+  // then one settled line per node. Verbose and stream output interleave with
+  // it, so those runs get plain lines.
+  const unicode = supportsUnicode();
+  const g = glyphsFor(unicode);
+  const progressPaint = createPaint(!isJson && colorEnabled(process.stderr));
+  const progress = createNodeProgress({
+    write: (s) => void process.stderr.write(s),
+    live: !isJson && richOutput(process.stderr) && !options.verbose && !options.stream,
+    unicode,
+    paint: progressPaint,
+    announce: true,
+  });
 
   const wfProgressObserver: Observer | undefined = isJson
     ? undefined
     : (event: ExecutionEvent) => {
         switch (event.type) {
           case "workflow:start":
-            process.stderr.write(`\n  \u25B2 ${chalk.bold(event.workflow)}\n\n`);
+            process.stderr.write(`\n  ${progressPaint.brand(g.brand)} ${progressPaint.strong(event.workflow)}\n\n`);
             break;
           case "node:enter":
             nodeEnterTimes.set(event.node, Date.now());
-            process.stderr.write(`  ${c.subtle("\u25CB")} ${chalk.dim(event.node)}\u2026\n`);
+            progress.enter(event.node);
+            break;
+          case "node:progress":
+            progress.tick(event.node);
             break;
           case "node:exit": {
-            const icon =
-              event.result.status === "success"
-                ? c.ok("\u2713")
-                : event.result.status === "skipped"
-                  ? c.subtle("\u2212")
-                  : c.fail("\u2717");
             const enterTime = nodeEnterTimes.get(event.node) ?? Date.now();
             const elapsedMs = Date.now() - enterTime;
-            const elapsed = chalk.dim(elapsedMs < 1000 ? `${elapsedMs}ms` : `${Math.round(elapsedMs / 100) / 10}s`);
-            if (isTTY) {
-              process.stderr.write(`\x1B[1A\x1B[2K  ${icon} ${event.node}  ${elapsed}\n`);
-            } else {
-              process.stderr.write(`  ${icon} ${event.node}  ${elapsed}\n`);
-            }
+            const elapsed = elapsedMs < 1000 ? `${elapsedMs}ms` : `${Math.round(elapsedMs / 100) / 10}s`;
+            const calls = event.result.toolCalls.length;
+            const detail = [elapsed, ...(calls > 0 ? [toolCallsText(calls)] : [])].join(` ${g.sep} `);
+            progress.exit(event.node, event.result.status, detail);
+            runLogger.flush();
             break;
           }
           case "workflow:end":
@@ -867,15 +1057,16 @@ export async function workflowRunAction(
   // Build workflow input — prefer --input JSON if provided, else fall back to config-derived input
   let workflowInput: Record<string, unknown>;
 
-  if (options.input && typeof options.input === "string") {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(options.input as string);
-    } catch {
-      console.error(chalk.red("  --input must be valid JSON"));
+  if (resume) {
+    workflowInput = resume.input;
+  } else if (options.input && typeof options.input === "string") {
+    const parsedInput = parseInputFlag(options.input);
+    if (!parsedInput.ok) {
+      for (const line of parsedInput.lines) console.error(chalk.red(`  ${line}`));
       process.exit(1);
       return;
     }
+    const parsed = parsedInput.value;
     // Validate against the workflow's declared `inputs` contract (when present).
     // Workflows without an `inputs` block pass through unchanged.
     const validated = validateRuntimeInput(workflow.inputs, parsed);
@@ -899,7 +1090,7 @@ export async function workflowRunAction(
       process.exit(1);
       return;
     }
-    workflowInput = validated.value;
+    workflowInput = mergeDryRunIntoInput(validated.value, config.dryRun);
   } else {
     workflowInput = {
       timeRange: config.timeRange,
@@ -954,28 +1145,127 @@ export async function workflowRunAction(
     console.log(c.subtle(`  cloud: ${wfCloudHandle.dashboardUrl}`));
   }
 
+  // Run history (#388): metadata-only record under .sweny/runs/, written once at run end.
+  const nodeTimer = createNodeTimer();
+  const runId = resume?.runId ?? newRunId(runStart);
+  // Run journal (#363): what `sweny workflow resume <run-id>` continues from.
+  const journal =
+    resume?.journal ??
+    (journalDisabled(options.journal, fileConfig["journal"])
+      ? undefined
+      : RunJournal.create({
+          runId,
+          workflowFile: path.resolve(file),
+          swenyVersion: version,
+          env: process.env,
+          logger: runLogger,
+        }));
+  // Map nodes (#575): children are journaled runs in slots under this run's directory
+  // (the same state dir, run and resume alike), or unjournaled with --no-journal.
+  const children =
+    journal instanceof RunJournal
+      ? createJournalChildHost({
+          parentRunId: runId,
+          parentDir: journal.dir,
+          swenyVersion: version,
+          env: process.env,
+          logger: runLogger,
+          harness: childHarness,
+        })
+      : createMemoryChildHost({ runId, harness: childHarness });
+  let historyRecorded = false;
+  const recordHistory = (results: Map<string, NodeResult>, trace: ExecutionTrace | undefined, crashed: boolean) => {
+    if (historyRecorded || historyDisabled(options.history, fileConfig["history"])) return;
+    historyRecorded = true;
+    try {
+      recordRun(
+        buildRunRecord({
+          runId,
+          workflow,
+          startedAtMs: runStart,
+          durationMs: Date.now() - runStart,
+          results,
+          trace,
+          nodeDurations: nodeTimer.durations,
+          crashed,
+        }),
+      );
+    } catch {
+      // history must never fail a run
+    }
+  };
+
   const observer = composeObservers(
     wfProgressObserver,
+    nodeTimer.observer,
     options.verbose ? createVerboseToolObserver() : undefined,
-    options.stream ? createStreamObserver() : undefined,
+    options.stream ? createStreamObserver(outputSecrets(skills)) : undefined,
     createCloudStreamObserver(config, wfCloudHandle),
   );
 
+  // #325: this is the primary run path (GitHub Action / CLI / MCP all land
+  // here), and previously never passed signal/timeoutMs/max_steps to
+  // execute() at all: a wedged node (hung tool call, runaway model turn)
+  // could hang the run indefinitely despite the abort/timeout plumbing
+  // existing in the executor. --timeout is a whole-run wall-clock budget,
+  // enforced by runWithWallClockBudget (shared with the .sweny/e2e/ batch
+  // runner in e2e.ts). Absent = DEFAULT_WORKFLOW_TIMEOUT_MS (60 min);
+  // `--timeout 0` = no wall-clock budget; junk is rejected above.
+  // --max-steps overrides the executor's own DEFAULT_MAX_STEPS when set.
+  const wfTimeoutMs = budget.timeoutMs;
+  const wfMaxSteps = budget.maxSteps;
+  // The job summary is written once: by the finished run, else by the crash path.
+  let stepSummaryWritten = false;
+
   try {
-    const { results, trace } = await execute(workflow, workflowInput, {
-      skills,
-      claude,
-      observer,
-      logger: consoleLogger,
-      cwd: process.cwd(),
-      env: process.env,
-      fetchAuth: config.fetchAuth,
-      offline: config.offline,
-      fileRoot: config.fileRoot || undefined,
-    });
+    const { results, trace } = await runWithWallClockBudget(
+      (signal) =>
+        execute(workflow, workflowInput, {
+          skills,
+          harness: claude,
+          observer,
+          logger: runLogger,
+          cwd: process.cwd(),
+          env: process.env,
+          fetchAuth: config.fetchAuth,
+          offline: config.offline,
+          fileRoot: config.fileRoot || undefined,
+          signal,
+          max_steps: wfMaxSteps,
+          // One trust domain per credential (#357): a URL, key or allowance a
+          // committed .env introduced is repo content, read as untrusted.
+          decider: operatorDeciderConfig(fileConfig, process.env, options.decider === false, (k) =>
+            trustedEnvValue(process.env, k),
+          ),
+          stageOutputs: options.stage === true,
+          journal,
+          children,
+          ...(spendBudget ? { budget: spendBudget } : {}),
+          harnessPolicy: resolveHarnessPolicy(
+            process.env,
+            typeof options.harnessPolicy === "string" ? options.harnessPolicy : undefined,
+            runLogger,
+          ),
+        }),
+      wfTimeoutMs,
+      `Workflow ${workflow.name}`,
+    );
 
     const wfDurationMs = Date.now() - runStart;
     const wfHasFailed = [...results.values()].some((r) => r.status === "failed");
+    journal?.end(wfHasFailed ? "failed" : "success");
+    recordHistory(results, trace, false);
+
+    // What the run answered (declared output fields, redacted), beside the history record, then a
+    // comparison with the previous run of this workflow for the "since last run" line.
+    const sinceLast: SinceLast | null = historyDisabled(options.history, fileConfig["history"])
+      ? null
+      : recordRunAnswers({
+          runId,
+          workflow,
+          results,
+          secrets: runSecretValues([...skills.values(), ...builtinSkills], process.env),
+        });
 
     // Close the cloud lifecycle session BEFORE the JSON early-exit so
     // every workflow run reports a terminal status, regardless of how
@@ -986,8 +1276,22 @@ export async function workflowRunAction(
       // silent
     }
 
+    // Receipt metadata belongs in the job summary, including --json and failed runs.
+    stepSummaryWritten = true;
+    writeStepSummary(
+      workflow,
+      results,
+      summarizeRun(results, wfDurationMs, false, trace),
+      trace,
+      process.env,
+      sinceLast ? formatSinceLastMarkdown(sinceLast) : null,
+    );
+
+    // Quiet by default (#536): an empty comment file, so no metadata-only PR comment.
+    if (options.commentFile) writeRunComment(options.commentFile);
+
     if (isJson) {
-      process.stdout.write(JSON.stringify(Object.fromEntries(results), null, 2) + "\n");
+      await writeResultJson(results, outputSecrets(skills));
       process.exit(wfHasFailed ? 1 : 0);
       return;
     }
@@ -1008,15 +1312,77 @@ export async function workflowRunAction(
       // silent
     }
 
+    // Run receipt (metadata only). The job summary was written before early exits.
+    runLogger.flush();
+    const receipt = summarizeRun(results, wfDurationMs, false, trace);
+
+    // The answer, above the receipt: the terminal node's result, or the failed node's error.
+    // Also saved to .sweny/runs/<id>/output.md (local only; --no-history skips the file).
+    // Redacted with the journal's redactor; in CI printed only with --show-output.
+    const finalOutput = resolveFinalOutput(workflow, results, {
+      trace,
+      secrets: runSecretValues([...skills.values(), ...builtinSkills], process.env),
+    });
+    if (finalOutput) {
+      const savedTo = historyDisabled(options.history, fileConfig["history"])
+        ? null
+        : writeFinalOutput(runId, formatFinalMarkdown(workflow, finalOutput));
+      const block = shouldPrintFinalOutput(options.showOutput === true, process.env)
+        ? formatFinalOutput(finalOutput, { outputPath: savedTo })
+        : formatSavedOutputLine(savedTo);
+      if (wfHasFailed) console.error(`${block}\n`);
+      else console.log(`${block}\n`);
+    }
+
+    // The receipt: a ticket on a TTY, one plain line in CI and pipes.
     if (wfHasFailed) {
-      console.error(chalk.red(`  Workflow failed\n`));
+      await writeReceipt(receipt, { workflow: workflow.id, runId, stream: process.stderr });
+      if (sinceLast) console.error(createPaint(colorEnabled(process.stderr)).muted(`  ${formatSinceLast(sinceLast)}`));
+      if (journal?.active) console.error(c.subtle(`  resume with: sweny workflow resume ${runId}\n`));
       process.exit(1);
       return;
     }
-    console.log(chalk.green(`  Workflow completed\n`));
+    await writeReceipt(receipt, { workflow: workflow.id, runId, stream: process.stdout });
+    if (sinceLast) console.log(createPaint(colorEnabled(process.stdout)).muted(`  ${formatSinceLast(sinceLast)}`));
+    // First successful real run in this workspace: one "what next" note (#534).
+    writeWhatNext({
+      stream: process.stdout,
+      ok: true,
+      quiet: Boolean(options.stream) || config.dryRun,
+    });
     process.exit(0);
   } catch (err) {
-    console.error(chalk.red(`\n  Error: ${err instanceof Error ? err.message : String(err)}\n`));
+    // A refused resume ran nothing: leave the run's journal and history as they were.
+    if (err instanceof JournalMismatchError || err instanceof JournalLockedError) {
+      console.error(chalk.red(`\n  ${err.message}\n`));
+      process.exit(1);
+      return;
+    }
+    progress.stop();
+    console.error(formatCrashError(err));
+    runLogger.flush();
+    const resumable = journal?.active === true;
+    journal?.end("crashed");
+    if (resumable) console.error(c.subtle(`  resume with: sweny workflow resume ${runId}`));
+    recordHistory(nodeTimer.lastResults, undefined, true);
+    const crashSummary = summarizeRun(new Map(), Date.now() - runStart, true);
+    await writeReceipt(crashSummary, { workflow: workflow.id, runId, crashed: true, stream: process.stderr });
+    // A crash records its receipt in the job summary; the PR gets no status comment.
+    if (!stepSummaryWritten) writeStepSummary(workflow, new Map(), crashSummary);
+    if (options.commentFile) writeRunComment(options.commentFile);
+    // Finalize the cloud run as failed (covers thrown errors, incl.
+    // RouteEvaluationError). Without this a crashed workflow run stays
+    // "running" in cloud forever.
+    try {
+      // PRIVACY: pass the raw error, not crashMsg. finishCloudLifecycle reduces it
+      // to error.name + a 200-char message: thrown messages can embed agent/LLM
+      // prose or log text, and the cloud gets metadata only. It also sends at
+      // most one finish per run, so a throw after the in-try finish cannot
+      // overwrite the real result with a second "failed".
+      await finishCloudLifecycle(config, wfCloudHandle, new Map(), Date.now() - runStart, "failed", err);
+    } catch {
+      // silent
+    }
     process.exit(1);
   }
 }
@@ -1040,12 +1406,26 @@ export function workflowExportAction(name: string): void {
 
 export function workflowValidateAction(file: string, options: { json?: boolean }): void {
   const result = loadAndValidateWorkflow(file);
+  // Missing skill env is a warning here, not a failure: `run` is where it blocks.
+  const warnings = result.ok
+    ? [
+        ...(result.warnings ?? []),
+        ...skillEnvWarnings(
+          result.workflow,
+          process.env,
+          builtinSkills.concat(configuredSkills(process.env, process.cwd())),
+        ),
+      ]
+    : [];
 
   if (options.json) {
     const errs = result.ok ? [] : result.errors;
-    process.stdout.write(JSON.stringify({ valid: result.ok, errors: errs }, null, 2) + "\n");
+    const payload: Record<string, unknown> = { valid: result.ok, errors: errs };
+    if (warnings.length > 0) payload.warnings = warnings;
+    process.stdout.write(JSON.stringify(payload, null, 2) + "\n");
   } else if (result.ok) {
     console.log(chalk.green(`  \u2713 ${file} is valid`));
+    for (const w of warnings) console.error(chalk.yellow(`  \u26A0 ${w}`));
   } else {
     console.error(
       chalk.red(`  \u2717 ${file} has ${result.errors.length} validation error${result.errors.length > 1 ? "s" : ""}:`),
@@ -1064,36 +1444,106 @@ workflowCmd
   .option("--json", "Output result as JSON")
   .action(workflowValidateAction);
 
+export function workflowUpgradeAction(file: string, options: { dryRun?: boolean }): void {
+  const result = upgradeWorkflowFile(file, { dryRun: options.dryRun });
+  if (result.status === "error") {
+    console.error(chalk.red(`  \u2717 ${result.message}`));
+    process.exit(1);
+    return;
+  }
+  if (result.status === "current") {
+    console.log(chalk.green(`  \u2713 ${file} is already at spec_version "${result.version}"`));
+    return;
+  }
+  const verb = result.status === "dry-run" ? "Would upgrade" : "Upgraded";
+  console.log(chalk.green(`  \u2713 ${verb} ${file}: spec_version "${result.from}" -> "${result.to}"`));
+  for (const step of result.steps) console.log(chalk.dim(`    - ${step}`));
+  for (const note of result.notes) {
+    const where = note.nodeId ? `node "${note.nodeId}": ` : "";
+    console.log(chalk.yellow(`    ${where}${note.comment.replace(/^sweny workflow upgrade: /, "")}`));
+  }
+  if (result.status === "dry-run") console.log(chalk.dim("    (dry run, file not changed)"));
+}
+
 workflowCmd
+  .command("upgrade <file>")
+  .description("Rewrite a workflow file at the current spec version (comments are kept where possible)")
+  .option("--dry-run", "Show what would change without writing the file")
+  .action(workflowUpgradeAction);
+
+const workflowRunCmd = workflowCmd
   .command("run [file]")
+  .description(WORKFLOW_RUN_DESCRIPTION)
+  // Not `.action(workflowRunAction)`: commander passes the Command as a third
+  // argument, which workflowRunAction would take for a resume context (#575),
+  // dropping --input and the config-derived input.
+  .action((file: string | undefined, options: Parameters<typeof workflowRunAction>[1]) =>
+    workflowRunAction(file, options),
+  );
+for (const [flags, description] of WORKFLOW_RUN_OPTIONS) {
+  workflowRunCmd.option(flags, description);
+}
+workflowRunCmd.option(
+  "--no-history",
+  "Do not record this run or save its output.md in .sweny/runs/ (or set `history: off` in .sweny.yml)",
+);
+workflowRunCmd.option(
+  "--show-output",
+  "Print the final answer in CI too (off by default in CI: only the path to output.md is printed)",
+);
+workflowRunCmd.option(
+  "--no-journal",
+  "Do not write a run journal (kept in the sweny state dir; or set `journal: off` in .sweny.yml); the run cannot be resumed",
+);
+
+const workflowResumeCmd = workflowCmd
+  .command("resume <run-id>")
   .description(
-    "Run a workflow from a YAML or JSON file. With no file, batch-runs every workflow in .sweny/e2e/ (lists and confirms first; use --yes to skip the prompt).",
+    "Resume a killed or failed `workflow run` from its journal: finished nodes are replayed without calling the agent, " +
+      "the first unfinished node runs again, and writes already applied are not re-sent",
   )
-  .option("--timeout <ms>", "Per-workflow timeout in ms for batch runs (default: 900000 = 15 min)")
-  .option("-y, --yes", "Skip the batch confirmation prompt (for CI)")
-  .option(
-    "--dry-run",
-    "Execute until the first conditional routing decision, then stop (no side effects past that point). NOTE: behavior changed in this release — previously --dry-run only printed the node list. For that behavior use --list-nodes.",
-  )
-  .option(
-    "--list-nodes",
-    "Validate, print nodes/skills, and exit without running. (Replaces the pre-Fix-#6 --dry-run behavior.)",
-  )
-  .option("--json", "Output result as JSON on stdout; suppress progress output")
-  .option("--stream", "Stream NDJSON events to stdout (for Studio / automation)")
-  .option(
-    "--verbose",
-    "Print each tool call's input and output inline (human-readable, truncated). Use --stream for full untruncated NDJSON.",
-  )
-  .option("--mermaid", "Output a Mermaid diagram with execution state after run")
-  .option("--input <json>", "JSON string of input data to pass to the workflow")
-  .action(workflowRunAction);
+  .action(async (runRef: string, options: Record<string, unknown>) => {
+    const discovered = configuredSkillsWithDiagnostics(process.env, process.cwd());
+    const known = new Set([...discovered.skills.map((s) => s.id), ...builtinSkills.map((s) => s.id)]);
+    const prepared = prepareResume(
+      runRef,
+      {
+        force: options.force === true,
+        allowRepeatWrites: options.allowRepeatWrites === true,
+        plan: options.plan === true,
+        workflow: typeof options.workflow === "string" ? options.workflow : undefined,
+        input: typeof options.input === "string" ? options.input : undefined,
+      },
+      { loadWorkflow: (f) => loadWorkflowFile(f, known), swenyVersion: version, env: process.env },
+    );
+    const out = options.json ? process.stderr : process.stdout;
+    for (const line of prepared.lines) out.write(`  ${line}\n`);
+    if (!prepared.ok) {
+      console.error(chalk.red(`\n  ${prepared.error}\n`));
+      process.exit(1);
+      return;
+    }
+    if ("planOnly" in prepared) {
+      process.exit(0);
+      return;
+    }
+    // The run's own input goes to the executor (--input was only checked against it).
+    const runOptions = { ...options, input: undefined } as Parameters<typeof workflowRunAction>[1];
+    await workflowRunAction(prepared.ctx.file, runOptions, prepared.ctx);
+  });
+for (const [flags, description] of WORKFLOW_RESUME_OPTIONS) workflowResumeCmd.option(flags, description);
+for (const [flags, description] of WORKFLOW_RUN_OPTIONS) {
+  if (RESUME_SHARED_RUN_FLAGS.includes(flags)) workflowResumeCmd.option(flags, description);
+}
+workflowResumeCmd.option("--no-history", "Do not update this run's record in .sweny/runs/");
+workflowResumeCmd.option("--show-output", "Print the final answer in CI too (off by default in CI)");
+registerRunsCommand(program);
 
 workflowCmd
   .command("diagram <file>")
   .description("Render a workflow as a Mermaid diagram (raw .mmd by default; .md output auto-fences)")
   .option("--direction <dir>", "Graph direction: TB (top-bottom) or LR (left-right)", "TB")
-  .option("--title <title>", "Inject a title header (off by default — raw Mermaid has no title)")
+  .option("--title <title>", "Inject a title header (off by default: raw Mermaid has no title)")
   .option("--block", "Wrap in ```mermaid fenced code block (forces fencing in any output)")
   .option("--no-block", "Force raw Mermaid even when writing to a .md file")
   .option("-o, --output <path>", "Write to a file instead of stdout (.mmd/.mermaid raw; .md fenced)")
@@ -1115,7 +1565,7 @@ workflowCmd
       console.warn("\x1B[33m  ⚠  `sweny workflow create` is deprecated. Use `sweny new` instead.\x1B[0m\n");
     }
     const skills = configuredSkills();
-    const claude = new ClaudeClient({
+    const claude = createHarness("claude-code", {
       maxTurns: 3,
       cwd: process.cwd(),
       logger: consoleLogger,
@@ -1162,7 +1612,7 @@ workflowCmd
         }
       }
     } catch (err) {
-      console.error(chalk.red(`\n  Error: ${err instanceof Error ? err.message : String(err)}\n`));
+      console.error(formatCrashError(err));
       process.exit(1);
     }
   });
@@ -1182,7 +1632,7 @@ workflowCmd
     }
 
     const skills = configuredSkills();
-    const claude = new ClaudeClient({
+    const claude = createHarness("claude-code", {
       maxTurns: 3,
       cwd: process.cwd(),
       logger: consoleLogger,
@@ -1235,7 +1685,7 @@ workflowCmd
         }
       }
     } catch (err) {
-      console.error(chalk.red(`\n  Error: ${err instanceof Error ? err.message : String(err)}\n`));
+      console.error(formatCrashError(err));
       process.exit(1);
     }
   });
@@ -1260,6 +1710,20 @@ workflowCmd
       console.log(chalk.dim(`    ${skill.description}`));
     }
     console.log();
+  });
+
+// ── sweny tool-bridge (hidden, #414) ──────────────────────────────────
+// stdio MCP shim a harness starts to reach this run's skill tools over the
+// per-run unix socket. Not for humans; started by harness/tool-bridge/server.ts.
+program
+  .command("tool-bridge", { hidden: true })
+  .description("Internal: stdio MCP shim for sweny skill tools")
+  .option("--socket <path>", "Per-run bridge socket")
+  .option("--connect <host:port>", "Per-run bridge TCP endpoint (inside the process sandbox, via its proxy)")
+  .option("--token <token>", "Per-run token (default: SWENY_TOOL_BRIDGE_TOKEN)")
+  .action(async (options: { socket?: string; connect?: string; token?: string }) => {
+    const { runToolBridgeShim } = await import("../harness/tool-bridge/shim.js");
+    await runToolBridgeShim({ socket: options.socket, connect: options.connect, token: options.token, version });
   });
 
 // ── sweny upgrade / update ────────────────────────────────────────────
@@ -1296,7 +1760,7 @@ program
           shell: process.platform === "win32",
         });
         if (res.error) {
-          process.stderr.write(chalk.red(`  Error: couldn't run ${cmd} — ${res.error.message}`) + "\n");
+          process.stderr.write(chalk.red(`  Error: couldn't run ${cmd}: ${res.error.message}`) + "\n");
           return 127;
         }
         return typeof res.status === "number" ? res.status : 1;

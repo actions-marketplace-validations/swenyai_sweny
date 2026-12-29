@@ -76,6 +76,50 @@ const fixtures: Fixture[] = [
     expected: true,
   },
   {
+    name: "edge with an expression when (#461)",
+    input: {
+      id: "d",
+      name: "D",
+      entry: "a",
+      nodes: { a: baseNode() },
+      edges: [{ from: "a", to: "a", max_iterations: 3, when: { expr: "a.n > 0" } }],
+    },
+    expected: true,
+  },
+  {
+    name: "edge when expression with an extra key (rejected)",
+    input: {
+      id: "d",
+      name: "D",
+      entry: "a",
+      nodes: { a: baseNode() },
+      edges: [{ from: "a", to: "a", max_iterations: 3, when: { expr: "a.n > 0", text: "n is positive" } }],
+    },
+    expected: false,
+  },
+  {
+    name: "edge when expression empty (rejected)",
+    input: {
+      id: "d",
+      name: "D",
+      entry: "a",
+      nodes: { a: baseNode() },
+      edges: [{ from: "a", to: "a", max_iterations: 3, when: { expr: "" } }],
+    },
+    expected: false,
+  },
+  {
+    name: "edge when of a non-string, non-object type (rejected)",
+    input: {
+      id: "d",
+      name: "D",
+      entry: "a",
+      nodes: { a: baseNode() },
+      edges: [{ from: "a", to: "a", max_iterations: 3, when: 7 }],
+    },
+    expected: false,
+  },
+  {
     name: "node with valid eval (function any_tool_called)",
     input: {
       id: "d",
@@ -140,10 +184,23 @@ const fixtures: Fixture[] = [
       entry: "a",
       nodes: { a: { ...baseNode(), skills: ["c"] } },
       edges: [],
-      skills: { c: { mcp: { url: "https://example.com/mcp" } } },
+      skills: { c: { instruction: "Use the server", mcp: { url: "https://example.com/mcp" } } },
     },
     expected: true,
   },
+
+  ...[undefined, "", "  "].map((instruction) => ({
+    name: `inline MCP skill without usable instruction (${JSON.stringify(instruction)})`,
+    input: {
+      id: "d",
+      name: "D",
+      entry: "a",
+      nodes: { a: baseNode() },
+      edges: [],
+      skills: { c: { ...(instruction === undefined ? {} : { instruction }), mcp: { url: "https://example.com/mcp" } } },
+    },
+    expected: false,
+  })),
 
   // ── Negative — Zod refine invariants ──────────────────────────────
   {
@@ -371,6 +428,42 @@ const fixtures: Fixture[] = [
     expected: false,
   },
   {
+    // #325: retry.max ceiling (10). Both validators must agree an absurd
+    // value is rejected, not just runtime (executor never even sees it).
+    name: "retry.max above the ceiling (both must reject)",
+    input: {
+      id: "d",
+      name: "D",
+      entry: "a",
+      nodes: {
+        a: {
+          ...baseNode(),
+          eval: [{ name: "x", kind: "function", rule: { any_tool_called: ["x"] } }],
+          retry: { max: 11 },
+        },
+      },
+      edges: [],
+    },
+    expected: false,
+  },
+  {
+    name: "retry.max at the ceiling (10, both must accept)",
+    input: {
+      id: "d",
+      name: "D",
+      entry: "a",
+      nodes: {
+        a: {
+          ...baseNode(),
+          eval: [{ name: "x", kind: "function", rule: { any_tool_called: ["x"] } }],
+          retry: { max: 10 },
+        },
+      },
+      edges: [],
+    },
+    expected: true,
+  },
+  {
     name: "output_matches entry with unknown key (strict: both must reject)",
     input: {
       id: "d",
@@ -460,6 +553,32 @@ const fixtures: Fixture[] = [
       edges: [],
     },
     expected: true,
+  },
+  {
+    name: "node with agent_env",
+    input: {
+      id: "d",
+      name: "D",
+      entry: "a",
+      nodes: {
+        a: { ...baseNode(), agent_env: ["GITHUB_TOKEN"] },
+      },
+      edges: [],
+    },
+    expected: true,
+  },
+  {
+    name: "agent_env with a name that is not an env var",
+    input: {
+      id: "d",
+      name: "D",
+      entry: "a",
+      nodes: {
+        a: { ...baseNode(), agent_env: ["GITHUB TOKEN"] },
+      },
+      edges: [],
+    },
+    expected: false,
   },
   {
     name: "node with a skill-tool deny filter",
@@ -924,6 +1043,182 @@ const fixtures: Fixture[] = [
     },
     expected: true,
   },
+  // ── #365 permissions + safe outputs ──────────────────────────────
+  ...(
+    [
+      ["permissions shorthand read", { permissions: "read" }, {}, true],
+      ["permissions object form", { permissions: { access: "write", deny: ["shell", "net"], strict: true } }, {}, true],
+      ["permissions unknown access", { permissions: "admin" }, {}, false],
+      ["permissions empty object", { permissions: {} }, {}, false],
+      ["permissions unknown deny class", { permissions: { deny: ["browser"] } }, {}, false],
+      ["permissions empty deny", { permissions: { deny: [] } }, {}, false],
+      ["permissions unknown key", { permissions: { access: "read", sudo: true } }, {}, false],
+      [
+        "full output declaration",
+        {
+          outputs: [
+            {
+              type: "issue",
+              via: "github",
+              max: 2,
+              target: "acme/api",
+              title_prefix: "[sweny] ",
+              labels: ["sweny"],
+              expires: "30m",
+            },
+          ],
+        },
+        {},
+        true,
+      ],
+      ["output type only", { outputs: [{ type: "comment" }] }, {}, true],
+      [
+        "issue_state reopen pinned to a number",
+        { outputs: [{ type: "issue_state", state: "reopen", number: 4 }] },
+        {},
+        true,
+      ],
+      [
+        "issue_state pinned to an input",
+        { outputs: [{ type: "issue_state", max: 10, number: { input: "issue" } }] },
+        {},
+        true,
+      ],
+      ["issue_state unknown state", { outputs: [{ type: "issue_state", state: "delete" }] }, {}, false],
+      ["issue_state allowed by the workflow ceiling", {}, { safe_outputs: { allow: ["issue_state"] } }, true],
+      ["output unknown type", { outputs: [{ type: "merge" }] }, {}, false],
+      ["output missing type", { outputs: [{ max: 1 }] }, {}, false],
+      ["output max 0", { outputs: [{ type: "issue", max: 0 }] }, {}, false],
+      ["output max above ceiling", { outputs: [{ type: "issue", max: 101 }] }, {}, false],
+      ["output bad expires", { outputs: [{ type: "issue", expires: "30 minutes" }] }, {}, false],
+      ["output zero expires", { outputs: [{ type: "issue", expires: "0m" }] }, {}, false],
+      ["output empty outputs list", { outputs: [] }, {}, false],
+      ["output unknown key", { outputs: [{ type: "issue", auto_merge: true }] }, {}, false],
+      ["output long title_prefix", { outputs: [{ type: "issue", title_prefix: "x".repeat(65) }] }, {}, false],
+      ["workflow permissions read", {}, { permissions: "read" }, true],
+      [
+        "full safe_outputs policy",
+        {},
+        {
+          safe_outputs: {
+            allow: ["comment", "issue"],
+            max: 3,
+            staged: true,
+            trusted_actors: ["octocat"],
+            trusted_associations: ["OWNER", "MEMBER"],
+            screen: true,
+          },
+        },
+        true,
+      ],
+      ["safe_outputs empty object", {}, { safe_outputs: {} }, true],
+      ["safe_outputs unknown type in allow", {}, { safe_outputs: { allow: ["merge"] } }, false],
+      ["safe_outputs unknown association", {}, { safe_outputs: { trusted_associations: ["ADMIN"] } }, false],
+      ["safe_outputs max 0", {}, { safe_outputs: { max: 0 } }, false],
+      ["safe_outputs unknown key", {}, { safe_outputs: { apply: "always" } }, false],
+    ] as [string, Record<string, unknown>, Record<string, unknown>, boolean][]
+  ).map(([name, node, top, expected]): Fixture => ({
+    name: `#365 ${name}`,
+    input: {
+      id: "d",
+      name: "D",
+      entry: "a",
+      nodes: { a: { ...baseNode(), ...node } },
+      edges: [],
+      ...top,
+    },
+    expected,
+  })),
+  // #357: the workflow decider block holds thresholds only (floors enforced);
+  // the provider lives in operator config and `mode` was removed.
+  ...(
+    [
+      ["empty decider", {}, true],
+      ["decider with thresholds", { min_confidence: 0.9, min_margin: 0.3 }, true],
+      ["decider at the floors", { min_confidence: 0.7, min_margin: 0.1 }, true],
+      ["decider below the confidence floor", { min_confidence: 0.69 }, false],
+      ["decider below the margin floor", { min_margin: 0.05 }, false],
+      ["decider confidence above 1", { min_confidence: 1.1 }, false],
+      ["decider with a provider", { provider: { base_url: "http://localhost:11434", model: "nimble" } }, false],
+      ["decider with the removed mode: shadow", { mode: "shadow" }, false],
+      ["decider with the removed mode: off", { mode: "off" }, false],
+      ["decider unknown key", { max_calls: 5 }, false],
+    ] as [string, Record<string, unknown>, boolean][]
+  ).map(([name, decider, expected]): Fixture => ({
+    name: `#357 ${name}`,
+    input: { id: "d", name: "D", entry: "a", nodes: { a: baseNode() }, edges: [], decider },
+    expected,
+  })),
+  ...(
+    [
+      ["route_by agent", "agent", true],
+      ["route_by decider", "decider", true],
+      ["route_by unknown", "model", false],
+    ] as [string, string, boolean][]
+  ).map(([name, route_by, expected]): Fixture => ({
+    name: `#357 ${name}`,
+    input: { id: "d", name: "D", entry: "a", nodes: { a: { ...baseNode(), route_by } }, edges: [] },
+    expected,
+  })),
+  // ── output_grounded (#580): function-only, strict config ─────────
+  ...(
+    [
+      ["function evaluator with an empty output_grounded", "function", {}, true],
+      [
+        "function evaluator with a full output_grounded",
+        "function",
+        {
+          paths: ["a"],
+          ids: ["b"],
+          patterns: ["url"],
+          allow: ["X-1"],
+          tools: ["t"],
+          inputs: false,
+          context: true,
+          stale: true,
+        },
+        true,
+      ],
+      ["output_grounded on a value evaluator", "value", {}, false],
+      ["output_grounded with an unknown key", "function", { nope: 1 }, false],
+      ["output_grounded with an empty paths list", "function", { paths: [] }, false],
+      ["output_grounded with a non-boolean stale", "function", { stale: "yes" }, false],
+      ["output_grounded with patterns: [] and a quote", "function", { patterns: [], quotes: [{ path: "q" }] }, true],
+      [
+        "output_grounded with a full quote",
+        "function",
+        { quotes: [{ path: "q", tools: ["t"], whitespace: "collapse" }] },
+        true,
+      ],
+      ["output_grounded with an empty quotes list", "function", { quotes: [] }, false],
+      ["output_grounded quote without a path", "function", { quotes: [{ tools: ["t"] }] }, false],
+      [
+        "output_grounded quote with an unknown whitespace",
+        "function",
+        { quotes: [{ path: "q", whitespace: "loose" }] },
+        false,
+      ],
+      ["output_grounded quote with an unknown key", "function", { quotes: [{ path: "q", x: 1 }] }, false],
+      ["output_grounded quote with a min_length", "function", { quotes: [{ path: "q", min_length: 3 }] }, true],
+      ["output_grounded quote with a zero min_length", "function", { quotes: [{ path: "q", min_length: 0 }] }, false],
+      [
+        "output_grounded quote with a fractional min_length",
+        "function",
+        { quotes: [{ path: "q", min_length: 2.5 }] },
+        false,
+      ],
+    ] as [string, string, Record<string, unknown>, boolean][]
+  ).map(([name, kind, output_grounded, expected]): Fixture => ({
+    name: `#580 ${name}`,
+    input: {
+      id: "d",
+      name: "D",
+      entry: "a",
+      nodes: { a: { ...baseNode(), eval: [{ name: "g", kind, rule: { output_grounded } }] } },
+      edges: [],
+    },
+    expected,
+  })),
 ];
 
 describe("Zod ↔ JSON Schema conformance", () => {
@@ -960,6 +1255,25 @@ const skillFixtures: Fixture[] = [
       tools: [{ name: "do_it", description: "does it", input_schema: { type: "object" } }],
     },
     expected: true,
+  },
+  {
+    name: "tool with access: read and access: write (#380)",
+    input: {
+      ...baseSkill(),
+      tools: [
+        { name: "get_it", description: "reads", input_schema: { type: "object" }, access: "read" },
+        { name: "do_it", description: "writes", input_schema: { type: "object" }, access: "write" },
+      ],
+    },
+    expected: true,
+  },
+  {
+    name: "tool with an unknown access value (rejected by both)",
+    input: {
+      ...baseSkill(),
+      tools: [{ name: "do_it", description: "does it", input_schema: { type: "object" }, access: "admin" }],
+    },
+    expected: false,
   },
   {
     name: "skill with instruction only",

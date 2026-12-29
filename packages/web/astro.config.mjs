@@ -16,9 +16,9 @@ export default defineConfig({
   integrations: [
     react(),
     starlight({
-      customCss: ["./src/styles/explorer-overrides.css", "./src/styles/mobile.css"],
+      customCss: ["./src/styles/brand.css", "./src/styles/explorer-overrides.css", "./src/styles/mobile.css"],
       title: "SWEny",
-      description: "Turn natural language into reliable AI workflows",
+      description: "Workflows for coding agents. One set of rules, a receipt for every run.",
       favicon: "/favicon.svg",
       head: [
         { tag: "link", attrs: { rel: "apple-touch-icon", href: "/apple-touch-icon.png" } },
@@ -48,6 +48,7 @@ export default defineConfig({
             { label: "Concepts", slug: "getting-started/concepts" },
             { label: "Quick Start", slug: "getting-started/quick-start" },
             { label: "Walkthrough", slug: "getting-started/walkthrough" },
+            { label: "Agents and policies", slug: "getting-started/agents-and-policies" },
             { label: "FAQ", slug: "getting-started/faq" },
           ],
         },
@@ -56,6 +57,7 @@ export default defineConfig({
           items: [
             { label: "Quick Start", slug: "cli" },
             { label: "Commands", slug: "cli/commands" },
+            { label: "Resume a run", slug: "cli/resume" },
             { label: "E2E Testing", slug: "cli/e2e" },
             { label: "Examples", slug: "cli/examples" },
           ],
@@ -67,6 +69,7 @@ export default defineConfig({
             { label: "Custom Workflows", slug: "workflows/custom" },
             { label: "Triage", slug: "workflows/triage" },
             { label: "Implement", slug: "workflows/implement" },
+            { label: "Recurring Packs", slug: "workflows/packs" },
             { label: "YAML Reference", slug: "workflows/yaml-reference" },
           ],
         },
@@ -116,9 +119,12 @@ export default defineConfig({
           items: [
             { label: "Architecture", slug: "advanced/architecture" },
             { label: "Model Gateway (LiteLLM)", slug: "advanced/model-gateway" },
+            { label: "Agent Sandbox", slug: "advanced/agent-sandbox" },
+            { label: "Decision Models", slug: "advanced/decision-models" },
             { label: "MCP Servers", slug: "advanced/mcp-servers" },
             { label: "Claude Code Plugin", slug: "advanced/mcp-plugin" },
             { label: "Troubleshooting", slug: "advanced/troubleshooting" },
+            { label: "Test a Workflow", slug: "advanced/workflow-testing" },
           ],
         },
       ],

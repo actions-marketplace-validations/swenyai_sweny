@@ -12,7 +12,7 @@ import chalk from "chalk";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
 import { execute } from "../executor.js";
-import { ClaudeClient } from "../claude.js";
+import { createHarness } from "../harness/index.js";
 import { createSkillMap } from "../skills/index.js";
 import { configuredSkills } from "../skills/custom-loader.js";
 import { consoleLogger } from "../types.js";
@@ -133,17 +133,17 @@ This returns element references like @e1, @e2, @e3.
 Use those refs with: agent-browser click @e5, agent-browser fill @e7 "text", etc.
 
 Available commands:
-- agent-browser open <url> — navigate to URL
-- agent-browser snapshot — get accessibility tree with @refs
-- agent-browser click <ref> — click an element
-- agent-browser fill <ref> <text> — clear input and fill with text
-- agent-browser press <key> — press keyboard key (Enter, Tab, Escape)
-- agent-browser get url — get current page URL
-- agent-browser get text <ref> — get element text content
-- agent-browser screenshot <path> — save screenshot to file
-- agent-browser scroll <direction> <pixels> — scroll page
-- agent-browser scrollintoview <ref> — scroll element into view
-- agent-browser select <ref> <value> — select dropdown option`,
+- agent-browser open <url> - navigate to URL
+- agent-browser snapshot - get accessibility tree with @refs
+- agent-browser click <ref> - click an element
+- agent-browser fill <ref> <text> - clear input and fill with text
+- agent-browser press <key> - press keyboard key (Enter, Tab, Escape)
+- agent-browser get url - get current page URL
+- agent-browser get text <ref> - get element text content
+- agent-browser screenshot <path> - save screenshot to file
+- agent-browser scroll <direction> <pixels> - scroll page
+- agent-browser scrollintoview <ref> - scroll element into view
+- agent-browser select <ref> <value> - select dropdown option`,
     skills: [],
     output: {
       type: "object",
@@ -191,7 +191,7 @@ Use curl to call the Supabase Admin API:
 2. Filter for emails starting with "e2e-" and ending with "@yourapp.test"
 3. Delete each matching user: DELETE {SUPABASE_URL}/auth/v1/admin/users/{user_id}
 
-If no test users are found, that's fine — skip gracefully.
+If no test users are found, that's fine - skip gracefully.
 If the service role key is not available, skip cleanup gracefully.`;
       break;
 
@@ -571,6 +571,7 @@ export function buildFlowWorkflow(flow: FlowConfig, baseUrl: string, cleanup?: C
     id: `e2e-${flow.type}`,
     name: `E2E: ${typeName}`,
     description: `End-to-end test for ${flow.type} flow`,
+    workflow_type: "e2e_test",
     entry: "setup",
     nodes,
     edges,
@@ -593,7 +594,7 @@ const CLEANUP_ENV_VARS: Record<string, Array<{ key: string; hint?: string }>> = 
  */
 export function buildE2eEnvTemplate(selections: E2eSelections): string {
   const lines: string[] = [];
-  lines.push("# E2E Testing — SWEny");
+  lines.push("# E2E Testing - SWEny");
   lines.push("# Fill in values, then run: sweny workflow run");
   lines.push("");
 
@@ -750,7 +751,7 @@ export async function runE2eInit(options: E2eInitOptions = {}): Promise<void> {
       });
       if (p.isCancel(overwrite)) cancel();
       if (!overwrite) {
-        p.cancel("Setup cancelled — existing files preserved.");
+        p.cancel("Setup cancelled - existing files preserved.");
         process.exit(0);
       }
     }
@@ -856,7 +857,7 @@ export async function runE2eInit(options: E2eInitOptions = {}): Promise<void> {
       fs.appendFileSync(envPath, "\n" + envContent, "utf-8");
       p.log.success(`Appended E2E vars to ${chalk.cyan(".env")}`);
     } else {
-      p.log.warn(".env already has E2E vars — skipped");
+      p.log.warn(".env already has E2E vars - skipped");
     }
   } else {
     fs.writeFileSync(envPath, envContent, "utf-8");
@@ -877,7 +878,15 @@ export async function runE2eInit(options: E2eInitOptions = {}): Promise<void> {
 
 // ── Timeout helper ─────────────────────────────────────────────────────
 
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string, onTimeout?: () => void): Promise<T> {
+/**
+ * Default wall-clock budget (60 min) for a single workflow run when the
+ * caller doesn't pass `--timeout`. `--timeout 0` disables it. Shared by the e2e batch runner and the primary
+ * `sweny workflow run <file>` path (see main.ts workflowRunAction) so both
+ * fail loudly on a wedged node instead of hanging CI indefinitely. See #325.
+ */
+export const DEFAULT_WORKFLOW_TIMEOUT_MS = 60 * 60 * 1000;
+
+export function withTimeout<T>(promise: Promise<T>, ms: number, label: string, onTimeout?: () => void): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => {
       // Abort the underlying work first so it stops advancing and the in-flight
@@ -891,6 +900,30 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string, onTimeou
       .catch(reject)
       .finally(() => clearTimeout(timer));
   });
+}
+
+/**
+ * Run a workflow execution under a whole-run wall-clock budget, aborting the
+ * in-flight run via `AbortSignal` when the budget is exceeded.
+ *
+ * Shared by the `.sweny/e2e/` batch runner (below) and the primary
+ * `sweny workflow run <file>` path (main.ts `workflowRunAction`) so both
+ * paths get the same abort/timeout behavior from one implementation instead
+ * of main.ts re-deriving it. Before #325, `workflowRunAction` never wired
+ * `--timeout` or an abort signal into `execute()` at all: a wedged node
+ * (hung tool call, runaway model turn) could hang the primary run path
+ * indefinitely even though the abort/timeout plumbing already existed in
+ * the executor and `claude.run`.
+ */
+export async function runWithWallClockBudget<T>(
+  run: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  label: string,
+): Promise<T> {
+  const controller = new AbortController();
+  // timeoutMs <= 0 means no wall-clock budget (`--timeout 0`).
+  if (!(timeoutMs > 0)) return run(controller.signal);
+  return withTimeout(run(controller.signal), timeoutMs, label, () => controller.abort());
 }
 
 // ── E2E Run ────────────────────────────────────────────────────────────
@@ -920,7 +953,7 @@ export function batchRunDecision(opts: { yes?: boolean; isTTY: boolean }): "run"
  */
 export async function runE2eRun(options: E2eRunOptions): Promise<void> {
   const cwd = process.cwd();
-  const timeoutMs = options.timeout || 15 * 60 * 1000;
+  const timeoutMs = options.timeout ?? DEFAULT_WORKFLOW_TIMEOUT_MS;
 
   // 1. Discover workflow files
   let files: string[];
@@ -1012,7 +1045,7 @@ export async function runE2eRun(options: E2eRunOptions): Promise<void> {
 
     // Build skills + Claude client
     const skills = createSkillMap(configuredSkills(process.env, cwd));
-    const claude = new ClaudeClient({
+    const claude = createHarness("claude-code", {
       maxTurns: 80,
       cwd,
       logger: consoleLogger,
@@ -1039,26 +1072,25 @@ export async function runE2eRun(options: E2eRunOptions): Promise<void> {
           const elapsed = ((Date.now() - enterTime) / 1000).toFixed(1);
           const status = (event.result.data?.status as string) || event.result.status;
           if (isTTY) {
-            process.stderr.write(`\x1B[1A\x1B[2K  ${icon} ${event.node} — ${status} (${elapsed}s)\n`);
+            process.stderr.write(`\x1B[1A\x1B[2K  ${icon} ${event.node} - ${status} (${elapsed}s)\n`);
           } else {
-            process.stderr.write(`  ${icon} ${event.node} — ${status} (${elapsed}s)\n`);
+            process.stderr.write(`  ${icon} ${event.node} - ${status} (${elapsed}s)\n`);
           }
           break;
         }
       }
     };
 
-    const controller = new AbortController();
     try {
-      const { results } = await withTimeout(
-        execute(
-          workflow,
-          { run_id: vars.run_id, base_url: vars.base_url },
-          { skills, claude, observer, logger: consoleLogger, signal: controller.signal },
-        ),
+      const { results } = await runWithWallClockBudget(
+        (signal) =>
+          execute(
+            workflow,
+            { run_id: vars.run_id, base_url: vars.base_url },
+            { skills, claude, observer, logger: consoleLogger, signal },
+          ),
         timeoutMs,
         `Workflow ${workflow.name}`,
-        () => controller.abort(),
       );
 
       // Extract report

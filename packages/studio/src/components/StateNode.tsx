@@ -1,6 +1,7 @@
 import { Handle, Position, type Node as RFNode, type NodeProps } from "@xyflow/react";
 import type { Node } from "@sweny-ai/core";
 import { SkillIcon } from "./SkillIcon.js";
+import { tok } from "../theme.js";
 
 export type NodeExecStatus = "current" | "success" | "failed" | "skipped" | "pending";
 
@@ -22,15 +23,16 @@ const execStyle: Record<NodeExecStatus, { shadow: string; bg: string; borderColo
     bg: "rgba(59,130,246,0.1)",
     borderColor: "#3b82f6",
   },
-  success: { shadow: "0 0 0 1.5px #22c55e", bg: "rgba(34,197,94,0.07)", borderColor: "#22c55e" },
+  // Brand success is blue (matches PR and CLI output); the live node keeps the stronger glow.
+  success: { shadow: `0 0 0 1.5px ${tok("success")}`, bg: "rgba(96,165,250,0.08)", borderColor: tok("success") },
   failed: { shadow: "0 0 0 1.5px #ef4444", bg: "rgba(239,68,68,0.09)", borderColor: "#ef4444" },
   skipped: { shadow: "none", bg: "rgba(107,114,128,0.04)", borderColor: "rgba(100,116,139,0.3)" },
-  pending: { shadow: "0 2px 12px rgba(0,0,0,0.5)", bg: "rgba(8,14,26,0.92)", borderColor: "" },
+  pending: { shadow: "0 2px 12px rgba(15,23,42,0.28)", bg: tok("nodeBg"), borderColor: "" },
 };
 
 const skillColors: Record<string, string> = {
-  github: "#6366f1",
-  linear: "#818cf8",
+  github: "#3b82f6",
+  linear: "#60a5fa",
   sentry: "#f472b6",
   datadog: "#a78bfa",
   betterstack: "#22d3ee",
@@ -43,7 +45,7 @@ export function StateNode({ data }: NodeProps<StateNodeType>) {
   const { nodeId, node, isEntry, isTerminal, skills, execStatus, isUnreachable } = data;
   const exec = execStyle[execStatus];
 
-  const accentColor = skills.length > 0 ? (skillColors[skills[0].id] ?? "#6366f1") : "#64748b";
+  const accentColor = skills.length > 0 ? (skillColors[skills[0].id] ?? "#3b82f6") : "#64748b";
   const showUnreachable = isUnreachable && !exec.borderColor;
   const borderColor =
     exec.borderColor || (showUnreachable ? "#f97316" : isEntry ? accentColor + "cc" : accentColor + "40");
@@ -105,7 +107,7 @@ export function StateNode({ data }: NodeProps<StateNodeType>) {
                 fontSize: 12,
                 fontWeight: 700,
                 lineHeight: 1.3,
-                color: "#dde5f0",
+                color: tok("text"),
                 flex: 1,
                 opacity: textOpacity,
               }}
@@ -140,7 +142,7 @@ export function StateNode({ data }: NodeProps<StateNodeType>) {
             style={{
               fontFamily: "ui-monospace, 'Cascadia Code', monospace",
               fontSize: 9,
-              color: "#64748b",
+              color: tok("textMuted"),
               opacity: textOpacity,
             }}
           >
@@ -158,8 +160,8 @@ export function StateNode({ data }: NodeProps<StateNodeType>) {
                     fontWeight: 600,
                     padding: "1px 5px",
                     borderRadius: 3,
-                    background: `${skillColors[skill.id] ?? "#6366f1"}20`,
-                    color: skillColors[skill.id] ?? "#6366f1",
+                    background: `${skillColors[skill.id] ?? "#3b82f6"}20`,
+                    color: skillColors[skill.id] ?? "#3b82f6",
                     flexShrink: 0,
                     opacity: textOpacity,
                     display: "inline-flex",

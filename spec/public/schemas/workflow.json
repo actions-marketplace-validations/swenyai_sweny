@@ -51,6 +51,209 @@
         }
       ]
     },
+    "AgentNodeRules": {
+      "required": ["instruction"],
+      "properties": {
+        "kind": {
+          "const": "agent"
+        }
+      },
+      "not": {
+        "anyOf": [
+          {
+            "required": ["over"]
+          },
+          {
+            "required": ["items"]
+          },
+          {
+            "required": ["key"]
+          },
+          {
+            "required": ["workflow"]
+          },
+          {
+            "required": ["result"]
+          },
+          {
+            "required": ["with"]
+          },
+          {
+            "required": ["concurrency"]
+          },
+          {
+            "required": ["max_items"]
+          },
+          {
+            "required": ["on_item_fail"]
+          },
+          {
+            "required": ["min_success"]
+          },
+          {
+            "required": ["on_empty"]
+          },
+          {
+            "required": ["item_budget"]
+          },
+          {
+            "required": ["isolation"]
+          }
+        ]
+      }
+    },
+    "MapNodeRules": {
+      "required": ["kind", "name", "key", "workflow", "result"],
+      "properties": {
+        "skills": {
+          "maxItems": 0
+        }
+      },
+      "not": {
+        "anyOf": [
+          {
+            "required": ["instruction"]
+          },
+          {
+            "required": ["output"]
+          },
+          {
+            "required": ["max_turns"]
+          },
+          {
+            "required": ["budget"]
+          },
+          {
+            "required": ["disallowed_tools"]
+          },
+          {
+            "required": ["agent_env"]
+          },
+          {
+            "required": ["tools"]
+          },
+          {
+            "required": ["fail_soft"]
+          },
+          {
+            "required": ["route_by"]
+          },
+          {
+            "required": ["permissions"]
+          },
+          {
+            "required": ["outputs"]
+          },
+          {
+            "required": ["rules"]
+          },
+          {
+            "required": ["context"]
+          },
+          {
+            "required": ["eval"]
+          },
+          {
+            "required": ["eval_policy"]
+          },
+          {
+            "required": ["judge_model"]
+          },
+          {
+            "required": ["model"]
+          },
+          {
+            "required": ["requires"]
+          },
+          {
+            "required": ["retry"]
+          }
+        ]
+      }
+    },
+    "ChildWorkflow": {
+      "type": "object",
+      "description": "A child workflow written inline in a map node: a workflow whose id and name default to the map node's.",
+      "required": ["entry", "nodes", "edges"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string"
+        },
+        "spec_version": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*$"
+        },
+        "entry": {
+          "type": "string",
+          "minLength": 1
+        },
+        "nodes": {
+          "type": "object",
+          "additionalProperties": {
+            "allOf": [
+              {
+                "$ref": "#/properties/nodes/additionalProperties"
+              },
+              {
+                "properties": {
+                  "kind": {
+                    "const": "agent"
+                  }
+                }
+              }
+            ]
+          }
+        },
+        "edges": {
+          "$ref": "#/properties/edges"
+        },
+        "skills": {
+          "$ref": "#/properties/skills"
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Source"
+          }
+        },
+        "context": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Source"
+          }
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "judge_model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "budget": {
+          "$ref": "#/$defs/Budget"
+        },
+        "context_mode": {
+          "type": "string",
+          "enum": ["bounded", "full"]
+        },
+        "inputs": {
+          "$ref": "#/properties/inputs"
+        },
+        "permissions": {
+          "$ref": "#/$defs/Permissions"
+        }
+      }
+    },
     "NodeSources": {
       "oneOf": [
         {
@@ -165,6 +368,93 @@
                 "$ref": "#/$defs/OutputMatch"
               },
               "minItems": 1
+            },
+            "output_grounded": {
+              "type": "object",
+              "description": "function only. Every id and URL in the output must appear in the node's successful read-tool outputs, its instruction, the workflow input or prior nodes' context.",
+              "additionalProperties": false,
+              "properties": {
+                "paths": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "minItems": 1
+                },
+                "ids": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "minItems": 1
+                },
+                "patterns": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "allow": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "minItems": 1
+                },
+                "tools": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "minItems": 1
+                },
+                "inputs": {
+                  "type": "boolean"
+                },
+                "context": {
+                  "type": "boolean"
+                },
+                "stale": {
+                  "type": "boolean"
+                },
+                "quotes": {
+                  "type": "array",
+                  "minItems": 1,
+                  "description": "Values that must appear verbatim in a tool's output.",
+                  "items": {
+                    "type": "object",
+                    "required": ["path"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "path": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "tools": {
+                        "type": "array",
+                        "items": {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        "minItems": 1
+                      },
+                      "whitespace": {
+                        "type": "string",
+                        "enum": ["exact", "trim", "collapse"]
+                      },
+                      "min_length": {
+                        "type": "integer",
+                        "minimum": 1
+                      }
+                    }
+                  }
+                }
+              }
             }
           }
         },
@@ -225,8 +515,203 @@
               "required": ["rule"]
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "value"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "rule": {
+                "not": {
+                  "required": ["output_grounded"]
+                }
+              }
+            }
+          }
         }
       ]
+    },
+    "Permissions": {
+      "description": "What a node's agent may do. 'read' runs it read-only: only access: read skill tools, no external skill MCP servers, no file-write, edit, fetch or subagent built-ins, and no shell (on Codex, a shell confined to its OS read-only sandbox). On the workflow it is the default and the ceiling for every node.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": ["read", "write"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "access": {
+              "type": "string",
+              "enum": ["read", "write"]
+            },
+            "deny": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": ["shell", "write", "edit", "net", "subagent"]
+              },
+              "minItems": 1,
+              "description": "Built-in tool classes the agent must not have, compiled per harness."
+            },
+            "allow": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": ["shell", "write", "edit", "net", "subagent"]
+              },
+              "minItems": 1,
+              "description": "Built-in tool classes a write node opts into beyond its default list (today only 'subagent' is left out by default). 'deny' wins; a read node may not allow any. A harness with no built-in of a class reports it."
+            },
+            "strict": {
+              "type": "boolean",
+              "description": "Exclusive MCP (only the servers sweny injects), and refuse the node on a harness that cannot enforce the policy."
+            },
+            "native": {
+              "type": "string",
+              "enum": ["default", "none"],
+              "description": "'none' gives the agent no built-in tools and loads no settings, CLAUDE.md or skills from disk; only skill tools reach it. On the workflow it is a ceiling a node cannot lift. A harness that cannot honor it degrades, and refuses the node under strict."
+            }
+          }
+        }
+      ]
+    },
+    "Budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "description": "A spend ceiling. 'tokens' counts input plus output tokens as the harness reports them; 'cost_usd' is the harness-reported cost (never estimated). A crossing stops the agent and fails the node; the run halts.",
+      "properties": {
+        "tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Max input plus output tokens."
+        },
+        "cost_usd": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Max reported cost in USD."
+        }
+      }
+    },
+    "Decider": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Decision model thresholds for the nodes that set route_by: decider. The provider (URL, model, key) comes only from operator config (.sweny.yml or SWENY_DECIDER_* env), never from the workflow; 'provider' and the removed 'mode' key are rejected.",
+      "properties": {
+        "min_confidence": {
+          "type": "number",
+          "minimum": 0.7,
+          "maximum": 1,
+          "default": 0.85,
+          "description": "Accept the decider's answer only at or above this confidence."
+        },
+        "min_margin": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 1,
+          "default": 0.2,
+          "description": "Accept it only when the top label leads the runner-up by at least this much."
+        }
+      }
+    },
+    "SafeOutput": {
+      "type": "object",
+      "required": ["type"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["comment", "issue", "pr", "label", "issue_state", "slack_message", "email"]
+        },
+        "via": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Skill that applies the write. Default: the first node skill that supports the type."
+        },
+        "max": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "Max writes of this type from this node per run. Default 1."
+        },
+        "target": {
+          "description": "Pinned target (GitHub owner/repo, Linear team id, Slack channel id, email address), or { input: <name> } to take it from a run input. GitHub default: GITHUB_REPOSITORY. An output that pins number never takes its GitHub repository from the agent. slack_message and email must pin it.",
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "object",
+              "required": ["input"],
+              "additionalProperties": false,
+              "properties": {
+                "input": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          ]
+        },
+        "title_prefix": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Prepended to issue and PR titles that do not already start with it."
+        },
+        "labels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "description": "issue / pr: labels always added. label: the only labels the agent may add."
+        },
+        "expires": {
+          "type": "string",
+          "pattern": "^[1-9][0-9]*(s|m|h|d)$",
+          "description": "Drop an intent older than this when the write stage runs (e.g. 30m, 2h, 7d)."
+        },
+        "number": {
+          "description": "comment / label / issue_state: the only issue or PR this output may write to (GitHub number, Linear identifier), or { input: <name> } to pin it to a run input.",
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "object",
+              "required": ["input"],
+              "additionalProperties": false,
+              "properties": {
+                "input": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            }
+          ]
+        },
+        "state": {
+          "type": "string",
+          "enum": ["reopen", "close"],
+          "description": "issue_state: the one change this output may make (reopen or close). Default: either."
+        }
+      }
     }
   },
   "properties": {
@@ -240,6 +725,11 @@
     },
     "description": {
       "type": "string"
+    },
+    "spec_version": {
+      "type": "string",
+      "pattern": "^[1-9][0-9]*$",
+      "description": "Workflow spec version as a positive integer string. Absent means 1. Version 2 is safe by default: a node that declares no permissions and no outputs, in a workflow that declares no permissions, is read-only. Version 1 files are migrated in memory on load, keeping write on such nodes with one warning each; newer than the CLI supports is refused. Version 3 adds map nodes (kind: map); version 2 files run unchanged. Run `sweny workflow upgrade <file>` to rewrite a file at the current version."
     },
     "entry": {
       "type": "string",
@@ -275,10 +765,101 @@
       "minLength": 1,
       "description": "Default execution model for every node. Overridable per-node. Free-text passthrough (no registry); resolved as node.model ?? workflow.model ?? executor default."
     },
+    "permissions": {
+      "$ref": "#/$defs/Permissions",
+      "description": "Default and ceiling for every node's permissions. Absent: read (spec_version 2), write (spec_version 1)."
+    },
+    "safe_outputs": {
+      "type": "object",
+      "description": "Workflow-level safe-output policy: the ceiling on output types and run-wide limits.",
+      "additionalProperties": false,
+      "properties": {
+        "allow": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["comment", "issue", "pr", "label", "issue_state", "slack_message", "email"]
+          },
+          "minItems": 1,
+          "description": "Output types any node may declare. Absent: all types."
+        },
+        "max": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100,
+          "description": "Total writes per run across all nodes."
+        },
+        "staged": {
+          "type": "boolean",
+          "description": "Preview every write and apply none."
+        },
+        "trusted_actors": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1,
+          "description": "GitHub logins whose runs may write."
+        },
+        "trusted_associations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["OWNER", "MEMBER", "COLLABORATOR", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "NONE"]
+          },
+          "minItems": 1,
+          "description": "Author associations (from the GitHub event payload) whose runs may write."
+        },
+        "screen": {
+          "type": "boolean",
+          "description": "One model call that may veto the writes after every deterministic check. It can never authorize one."
+        },
+        "approval": {
+          "type": "object",
+          "required": ["required"],
+          "additionalProperties": false,
+          "description": "spec_version 3: freeze every write into a bundle under the run's state dir; nothing is sent until `sweny publish <run> --approve`.",
+          "properties": {
+            "required": {
+              "type": "boolean",
+              "description": "Every write of the run waits for approval."
+            },
+            "expires": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]*(s|m|h|d)$",
+              "description": "How long a bundle stays publishable (e.g. 2h, 7d). Default 7d."
+            },
+            "approvers": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "minItems": 1,
+              "description": "Who may approve (local:<os user> on the CLI). Absent: any local user."
+            }
+          }
+        }
+      }
+    },
     "judge_budget": {
       "type": "integer",
       "minimum": 0,
       "description": "Soft cap on expected judge calls per workflow run. Executor warns at load time if exceeded; not a hard runtime cap in v1."
+    },
+    "budget": {
+      "$ref": "#/$defs/Budget",
+      "description": "Spend ceiling for the whole run and for every node. A node's own budget may only narrow it. The CLI's --max-tokens and --max-cost tighten it further."
+    },
+    "decider": {
+      "$ref": "#/$defs/Decider",
+      "description": "Thresholds for the decision model that decides the routes of route_by: decider nodes when confident. Default: 0.85 confidence, 0.2 margin."
+    },
+    "context_mode": {
+      "type": "string",
+      "enum": ["bounded", "full"],
+      "description": "What prior results a node's prompt receives. bounded (default): only nodes it can depend on, and a schema'd node's declared fields instead of its free-text summary. full: every prior node's complete data."
     },
     "inputs": {
       "type": "object",
@@ -418,9 +999,110 @@
       "type": "object",
       "additionalProperties": {
         "type": "object",
-        "required": ["name", "instruction"],
+        "required": ["name"],
         "additionalProperties": false,
+        "if": {
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "const": "map"
+            }
+          }
+        },
+        "then": {
+          "$ref": "#/$defs/MapNodeRules"
+        },
+        "else": {
+          "$ref": "#/$defs/AgentNodeRules"
+        },
         "properties": {
+          "kind": {
+            "type": "string",
+            "enum": ["agent", "map"],
+            "description": "'agent' (default): one agent run. 'map' (spec_version 3): one complete, read-only child SWEny run per item, results keyed by item."
+          },
+          "over": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Map nodes: path to the item array, input.<field> or <node>.<field>. Exactly one of over and items."
+          },
+          "items": {
+            "type": "array",
+            "description": "Map nodes: a literal item list. Exactly one of over and items."
+          },
+          "key": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Map nodes: the item field whose value keys each item (unique, [A-Za-z0-9_-]{1,64}), or $index for the position."
+          },
+          "workflow": {
+            "description": "Map nodes: the child workflow each item runs, a file path (relative to this file) or an inline workflow. Its nodes run read-only and declare no outputs; it may not contain a map.",
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "$ref": "#/$defs/ChildWorkflow"
+              }
+            ]
+          },
+          "result": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Map nodes: the child node whose output is the item's result."
+          },
+          "with": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "minLength": 1
+            },
+            "description": "Map nodes: the only parent values a child receives, child input name -> input.<field> or <node>.<field>. A child's input is exactly { item, item_key, ...with }."
+          },
+          "concurrency": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16,
+            "description": "Map nodes: children running at once. Default 4."
+          },
+          "max_items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000,
+            "description": "Map nodes: more items than this fail the map before any spend. Default 50."
+          },
+          "on_item_fail": {
+            "type": "string",
+            "enum": ["fail_fast", "collect"],
+            "description": "Map nodes: 'fail_fast' (default) cancels the rest at the first failed item; 'collect' runs every item."
+          },
+          "min_success": {
+            "description": "Map nodes, collect only: successes the map needs. Default all.",
+            "oneOf": [
+              {
+                "const": "all"
+              },
+              {
+                "type": "integer",
+                "minimum": 1
+              }
+            ]
+          },
+          "on_empty": {
+            "type": "string",
+            "enum": ["succeed", "fail"],
+            "description": "Map nodes: an empty item list 'succeed's (default) with empty results, or 'fail's."
+          },
+          "item_budget": {
+            "$ref": "#/$defs/Budget",
+            "description": "Map nodes: spend ceiling for each child run. The workflow's budget caps all of them together."
+          },
+          "isolation": {
+            "type": "string",
+            "enum": ["inputs"],
+            "description": "Map nodes: what a child sees. 'inputs' (default): its item, its key and the with values, nothing else of the parent. Its skills' read tools still reach whatever their credentials can read."
+          },
           "name": {
             "type": "string",
             "minLength": 1
@@ -445,17 +1127,30 @@
             "minimum": 1,
             "description": "Max AI model turns for this node. When absent, the executor's default applies."
           },
+          "budget": {
+            "$ref": "#/$defs/Budget",
+            "description": "Spend ceiling for one visit to this node, retry attempts included. Never above the workflow's budget. Crossing it stops the agent and fails the node (fail_soft and on_fail: continue do not apply) and the run halts."
+          },
           "disallowed_tools": {
             "type": "array",
             "items": {
               "type": "string",
               "minLength": 1
             },
-            "description": "Built-in tool names the agent cannot use at this node (e.g. ['Bash']). Forwarded to the Claude Agent SDK's disallowedTools, which removes the tools from the model context entirely."
+            "description": "Built-in tool names the agent cannot use at this node, in the harness's own names (Claude Code: ['Bash']). Passed through to the harness: Claude Code removes them from the model context; Codex maps known names to tool classes and reports what it cannot deny as degraded. For portable workflows prefer tool classes in tools.deny."
+          },
+          "agent_env": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+            },
+            "minItems": 1,
+            "description": "Secrets this node's agent process gets in its env. Skill tools run in sweny, so by default the agent never holds a skill credential (GITHUB_TOKEN, LINEAR_API_KEY, ...). Name one here only when the agent's own shell needs it: the agent can use it outside sweny's opinions (any API call, any push). Not allowed on a permissions: read node; withheld in a staged or dry run."
           },
           "tools": {
             "type": "object",
-            "description": "Per-node filter over skill-provided tools. 'allow' keeps only the listed skill tools; 'deny' removes the listed skill tools (applied after 'allow'). Filtered tools are never registered for the node's run. Absent field = all skill tools exposed. Complements disallowed_tools, which covers built-in agent tools only.",
+            "description": "Per-node filter over skill-provided tools. 'allow' keeps only the listed skill tools; 'deny' removes the listed skill tools (applied after 'allow'). Filtered tools are never registered for the node's run. Absent field = all skill tools exposed. A 'deny' entry that names a portable tool class (shell, write, edit, net, subagent) also denies that class of built-in agent tools on every harness.",
             "additionalProperties": false,
             "anyOf": [
               {
@@ -480,13 +1175,36 @@
                   "type": "string",
                   "minLength": 1
                 },
-                "minItems": 1
+                "minItems": 1,
+                "description": "Skill tool names to remove, and/or portable tool classes (shell, write, edit, net, subagent) to deny for built-in agent tools. Each harness enforces a class natively or reports it as degraded; under strict harness policy an unenforceable class refuses the node."
               }
             }
           },
           "fail_soft": {
             "type": "boolean",
             "description": "When true, an agent-level failure at this node (max turns, early termination, SDK error) is downgraded to success with fail_soft: true and the error preserved in data; routing proceeds with partial output. Eval failures are not softened. Default false."
+          },
+          "on_fail": {
+            "type": "string",
+            "enum": ["halt", "continue"],
+            "description": "What to do when this node finishes 'failed' (agent-level failure, or an eval failure that exhausted retries and was not softened by fail_soft). 'halt' (default) stops the workflow with the failure surfaced so a broken node never advances down a conditional edge; 'continue' preserves the legacy fall-through where routing proceeds from the failed node. Distinct from requires.on_fail (the pre-condition gate)."
+          },
+          "route_by": {
+            "type": "string",
+            "enum": ["agent", "decider"],
+            "description": "Who picks this node's natural-language route. 'agent' (default): the agent's route evaluation. 'decider': the operator's decision model first, the agent when it is not confident. Expressions always win over both; put safety conditions in expressions."
+          },
+          "permissions": {
+            "$ref": "#/$defs/Permissions",
+            "description": "What this node's agent may do. Absent: read when the node declares outputs, else the workflow's permissions, else read (spec_version 2) or write (spec_version 1)."
+          },
+          "outputs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/SafeOutput"
+            },
+            "minItems": 1,
+            "description": "Typed write intents this node may emit with the emit_output tool. sweny applies them after the node, within the declared caps."
           },
           "rules": {
             "$ref": "#/$defs/NodeSources",
@@ -561,7 +1279,8 @@
             "properties": {
               "max": {
                 "type": "integer",
-                "minimum": 1
+                "minimum": 1,
+                "maximum": 10
               },
               "instruction": {
                 "oneOf": [
@@ -613,12 +1332,35 @@
             "minLength": 1
           },
           "when": {
+            "description": "Condition for taking this edge. A string is natural language, evaluated at runtime by the workflow's harness. An object { expr } is a deterministic expression over prior nodes' declared output fields, evaluated by sweny with no model call.",
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "object",
+                "required": ["expr"],
+                "additionalProperties": false,
+                "properties": {
+                  "expr": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 2000,
+                    "description": "Boolean expression: == != < <= > >= in, && || !, exists, string/number/boolean/null literals, and node.field paths to declared output fields."
+                  }
+                }
+              }
+            ]
+          },
+          "description": {
             "type": "string",
-            "description": "Natural language condition. Claude evaluates at runtime."
+            "minLength": 1,
+            "description": "The condition in natural language. For an { expr } edge, what the next rung reads when the expression cannot be evaluated because a field it needs is missing or invalid."
           },
           "max_iterations": {
             "type": "integer",
             "minimum": 1,
+            "maximum": 100,
             "description": "Max times this edge can be followed. Enables controlled retry loops."
           }
         }
@@ -629,14 +1371,7 @@
       "description": "Inline skill definitions scoped to this workflow",
       "additionalProperties": {
         "type": "object",
-        "anyOf": [
-          {
-            "required": ["instruction"]
-          },
-          {
-            "required": ["mcp"]
-          }
-        ],
+        "required": ["instruction"],
         "additionalProperties": false,
         "properties": {
           "name": {
@@ -647,6 +1382,7 @@
           },
           "instruction": {
             "type": "string",
+            "pattern": "\\S",
             "description": "Natural language expertise injected into the node prompt"
           },
           "mcp": {

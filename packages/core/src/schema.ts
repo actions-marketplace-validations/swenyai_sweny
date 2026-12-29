@@ -10,23 +10,57 @@
 import { z } from "zod";
 import type { Workflow, WorkflowType } from "./types.js";
 import {
+  AUTHOR_ASSOCIATIONS,
+  CONTEXT_MODES,
+  DECIDER_CONFIDENCE_FLOOR,
+  DECIDER_MARGIN_FLOOR,
+  DECIDER_MIN_CONFIDENCE,
+  DECIDER_MIN_MARGIN,
+  DECIDER_MODE_REMOVED,
+  DECIDER_PROVIDER_MOVED,
   EVALUATOR_KINDS,
   EVAL_POLICIES,
+  NODE_KINDS,
+  MAP_CONCURRENCY_CEILING,
+  MAP_ISOLATION,
+  MAP_MAX_ITEMS_CEILING,
+  MAP_ON_EMPTY,
+  MAP_ON_ITEM_FAIL,
   MCP_TRANSPORTS,
+  NODE_ACCESS,
+  NODE_NATIVE,
+  NODE_ON_FAIL,
   REQUIRES_ON_FAIL,
+  ROUTE_BY,
+  SAFE_OUTPUT_APPLIERS,
+  SAFE_OUTPUT_EXPIRES_PATTERN,
+  SAFE_OUTPUT_MAX_CEILING,
+  SAFE_OUTPUT_PINNED_TARGET,
+  SAFE_OUTPUT_STATES,
+  SAFE_OUTPUT_TYPES,
   SKILL_CATEGORIES,
   SKILL_ID_MAX_LENGTH,
   SKILL_ID_PATTERN,
+  TOOL_ACCESS,
+  TOOL_CLASSES,
   WORKFLOW_TYPES,
 } from "./types.js";
 import { sourceZ } from "./sources.js";
+import { resolveNodePermissions } from "./node-policy.js";
 import { workflowInputsZ, WORKFLOW_INPUT_TYPES } from "./inputs.js";
+import { checkExpression, isWhenExpression, WHEN_EXPR_MAX_LENGTH } from "./when.js";
+import { outputSchemaError } from "./output-contract.js";
+import { childWorkflowOf, isMapNode, mapNodeProblems, withMapOutputs } from "./map-spec.js";
+import { effectiveSpecVersion } from "./migrations.js";
+
+// Studio and other schema-only consumers label edges without importing the root entry.
+export { isWhenExpression, whenLabel } from "./when.js";
 export { sourceZ };
 export { workflowInputsZ };
 
 // ─── Zod Schemas ─────────────────────────────────────────────────
 
-export const jsonSchemaZ = z.record(z.unknown());
+export const jsonSchemaZ = z.record(z.string(), z.unknown());
 
 // .strict() to match the published skill JSON Schema's ConfigField
 // `additionalProperties: false`. Without it Zod silently STRIPPED an unknown
@@ -53,6 +87,7 @@ export const toolZ = z
     name: z.string().min(1),
     description: z.string(),
     input_schema: jsonSchemaZ,
+    access: z.enum(TOOL_ACCESS).optional(),
   })
   .strict();
 
@@ -64,8 +99,8 @@ export const mcpServerConfigZ = z
     command: z.string().optional(),
     args: z.array(z.string()).optional(),
     url: z.string().optional(),
-    headers: z.record(z.string()).optional(),
-    env: z.record(z.string()).optional(),
+    headers: z.record(z.string(), z.string()).optional(),
+    env: z.record(z.string(), z.string()).optional(),
   })
   .strict()
   .refine((c) => c.command || c.url, {
@@ -80,8 +115,8 @@ export const skillDefinitionZ = z
     mcp: mcpServerConfigZ.optional(),
   })
   .strict()
-  .refine((s) => s.instruction || s.mcp, {
-    message: "Inline skill must provide instruction, mcp, or both",
+  .refine((s) => Boolean(s.instruction?.trim()), {
+    message: "Inline skill must provide a non-empty instruction",
   });
 
 export const skillZ = z
@@ -90,11 +125,11 @@ export const skillZ = z
     name: z.string(),
     description: z.string(),
     category: skillCategoryZ,
-    config: z.record(configFieldZ).default({}),
+    config: z.record(z.string(), configFieldZ).default({}),
     tools: z.array(toolZ).default([]),
     instruction: z.string().optional(),
     mcp: mcpServerConfigZ.optional(),
-    mcpAliases: z.record(z.array(z.string().min(1)).min(1)).optional(),
+    mcpAliases: z.record(z.string(), z.array(z.string().min(1)).min(1)).optional(),
   })
   // Strict to match the published skill JSON Schema's
   // `additionalProperties: false`. Without this an unknown top-level key was
@@ -148,6 +183,34 @@ export const evalPolicyZ = z.enum(EVAL_POLICIES);
  */
 const SUPPORTED_EVAL_POLICIES = new Set<string>(["all_pass"]);
 
+/** `output_grounded` config (#580). Mirrors `OutputGroundedRule` in types.ts. */
+export const outputGroundedZ = z
+  .object({
+    paths: z.array(z.string().min(1)).min(1).optional(),
+    ids: z.array(z.string().min(1)).min(1).optional(),
+    // `[]` is allowed: it turns the pattern scan off.
+    patterns: z.array(z.string().min(1)).optional(),
+    allow: z.array(z.string().min(1)).min(1).optional(),
+    tools: z.array(z.string().min(1)).min(1).optional(),
+    inputs: z.boolean().optional(),
+    context: z.boolean().optional(),
+    stale: z.boolean().optional(),
+    quotes: z
+      .array(
+        z
+          .object({
+            path: z.string().min(1),
+            tools: z.array(z.string().min(1)).min(1).optional(),
+            whitespace: z.enum(["exact", "trim", "collapse"]).optional(),
+            min_length: z.number().int().min(1).optional(),
+          })
+          .strict(),
+      )
+      .min(1)
+      .optional(),
+  })
+  .strict();
+
 export const evaluatorRuleZ = z
   .object({
     any_tool_called: z.array(z.string().min(1)).min(1).optional(),
@@ -155,6 +218,7 @@ export const evaluatorRuleZ = z
     no_tool_called: z.array(z.string().min(1)).min(1).optional(),
     output_required: z.array(z.string().min(1)).min(1).optional(),
     output_matches: z.array(outputMatchZ).min(1).optional(),
+    output_grounded: outputGroundedZ.optional(),
   })
   .strict()
   .refine(
@@ -163,10 +227,11 @@ export const evaluatorRuleZ = z
       r.all_tools_called !== undefined ||
       r.no_tool_called !== undefined ||
       r.output_required !== undefined ||
-      r.output_matches !== undefined,
+      r.output_matches !== undefined ||
+      r.output_grounded !== undefined,
     {
       message:
-        "evaluator rule must declare at least one of: any_tool_called, all_tools_called, no_tool_called, output_required, output_matches",
+        "evaluator rule must declare at least one of: any_tool_called, all_tools_called, no_tool_called, output_required, output_matches, output_grounded",
     },
   );
 
@@ -201,6 +266,14 @@ export const evaluatorZ = z
           code: z.ZodIssueCode.custom,
           message: `evaluator '${e.name}' (kind: ${e.kind}) must declare a rule`,
           path: ["rule"],
+        });
+      }
+      // output_grounded reads the tool trace; a value evaluator would skip it and pass silently.
+      if (e.kind === "value" && e.rule?.output_grounded !== undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `evaluator '${e.name}' declares output_grounded on kind: value; output_grounded reads the tool trace, so declare it on kind: function`,
+          path: ["rule", "output_grounded"],
         });
       }
       if (e.rubric !== undefined || e.pass_when !== undefined || e.model !== undefined) {
@@ -258,23 +331,147 @@ export const nodeToolsZ = z
 const retryInstructionAutoZ = z.object({ auto: z.literal(true) }).strict();
 const retryInstructionReflectZ = z.object({ reflect: z.string().min(1) }).strict();
 
+/**
+ * Ceiling on `retry.max`. Each retry attempt re-invokes the agent on the
+ * node (full model spend), so an unbounded value here is an unbounded spend
+ * multiplier per node, independent of the workflow-level `max_steps` budget.
+ * 10 comfortably covers every declared workflow today (max observed: 1) while
+ * still catching a fat-fingered value (e.g. a missing digit) at author time
+ * instead of at runtime. See #325.
+ */
+export const NODE_RETRY_MAX_CEILING = 10;
+
+/**
+ * Ceiling on an edge's `max_iterations`. A bounded back-edge is still a spend
+ * multiplier (each lap re-runs model nodes), and the default `max_steps` is
+ * 200, so a value above this can never be reached in a default run and only
+ * hides a typo. See #325.
+ */
+export const EDGE_MAX_ITERATIONS_CEILING = 100;
+
 export const nodeRetryZ = z
   .object({
-    max: z.number().int().min(1),
+    max: z.number().int().min(1).max(NODE_RETRY_MAX_CEILING),
     instruction: z.union([z.string().min(1), retryInstructionAutoZ, retryInstructionReflectZ]).optional(),
   })
   .strict();
 
+/**
+ * Node / workflow permissions (#365): `read` | `write`, or an object with
+ * `access`, `deny` and `allow` (portable tool classes, #608) and `strict`. The
+ * object form must declare at least one key.
+ */
+export const nodePermissionsZ = z.union([
+  z.enum(NODE_ACCESS),
+  z
+    .object({
+      access: z.enum(NODE_ACCESS).optional(),
+      deny: z.array(z.enum(TOOL_CLASSES)).min(1).optional(),
+      allow: z.array(z.enum(TOOL_CLASSES)).min(1).optional(),
+      strict: z.boolean().optional(),
+      native: z.enum(NODE_NATIVE).optional(),
+    })
+    .strict()
+    .refine(
+      (p) =>
+        p.access !== undefined ||
+        p.deny !== undefined ||
+        p.allow !== undefined ||
+        p.strict !== undefined ||
+        p.native !== undefined,
+      { message: "permissions must declare at least one of access, deny, allow, strict, native" },
+    ),
+]);
+
+/**
+ * Spend ceiling (#449): input + output tokens and/or reported USD. The object
+ * must declare at least one of the two.
+ */
+export const budgetZ = z
+  .object({
+    tokens: z.number().int().min(1).optional(),
+    cost_usd: z.number().positive().optional(),
+  })
+  .strict()
+  .refine((b) => b.tokens !== undefined || b.cost_usd !== undefined, {
+    message: "budget must declare at least one of tokens, cost_usd",
+  });
+
+/**
+ * Decision model thresholds (#357) for the nodes that set `route_by:
+ * decider`. Thresholds may be raised, and lowered no further than the floors.
+ * The provider (endpoint, model, key) comes only from operator config.
+ *
+ * Shapes from the shadow-mode release fail with an explanation instead of
+ * silently changing routing: `mode` ({@link DECIDER_MODE_REMOVED}) and
+ * `provider` ({@link DECIDER_PROVIDER_MOVED}).
+ */
+export const deciderZ = z
+  .object({
+    mode: z.custom<never>(() => false, { message: DECIDER_MODE_REMOVED }).optional(),
+    provider: z.custom<never>(() => false, { message: DECIDER_PROVIDER_MOVED }).optional(),
+    min_confidence: z.number().min(DECIDER_CONFIDENCE_FLOOR).max(1).optional(),
+    min_margin: z.number().min(DECIDER_MARGIN_FLOOR).max(1).optional(),
+  })
+  .strict();
+
+/** One typed write intent a node may emit (#365). */
+export const safeOutputDeclarationZ = z
+  .object({
+    type: z.enum(SAFE_OUTPUT_TYPES),
+    via: z.string().min(1).optional(),
+    max: z.number().int().min(1).max(SAFE_OUTPUT_MAX_CEILING).optional(),
+    target: z.union([z.string().min(1), z.object({ input: z.string().min(1) }).strict()]).optional(),
+    title_prefix: z.string().min(1).max(64).optional(),
+    labels: z.array(z.string().min(1)).min(1).optional(),
+    expires: z.string().regex(SAFE_OUTPUT_EXPIRES_PATTERN).optional(),
+    number: z
+      .union([z.string().min(1), z.number().int().min(1), z.object({ input: z.string().min(1) }).strict()])
+      .optional(),
+    state: z.enum(SAFE_OUTPUT_STATES).optional(),
+  })
+  .strict();
+
+/** Workflow-level safe-output policy (#365): the ceiling and run-wide limits. */
+export const safeOutputsPolicyZ = z
+  .object({
+    allow: z.array(z.enum(SAFE_OUTPUT_TYPES)).min(1).optional(),
+    max: z.number().int().min(1).max(SAFE_OUTPUT_MAX_CEILING).optional(),
+    staged: z.boolean().optional(),
+    trusted_actors: z.array(z.string().min(1)).min(1).optional(),
+    trusted_associations: z.array(z.enum(AUTHOR_ASSOCIATIONS)).min(1).optional(),
+    screen: z.boolean().optional(),
+    approval: z
+      .object({
+        required: z.boolean(),
+        expires: z.string().regex(SAFE_OUTPUT_EXPIRES_PATTERN).optional(),
+        approvers: z.array(z.string().min(1)).min(1).optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+
+/** An environment variable name (`agent_env` entries). */
+export const ENV_VAR_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
 export const nodeZ = z
   .object({
+    kind: z.literal("agent").optional(),
     name: z.string().min(1),
     instruction: sourceZ,
     skills: z.array(z.string()).default([]),
     output: jsonSchemaZ.optional(),
     max_turns: z.number().int().min(1).optional(),
+    budget: budgetZ.optional(),
     disallowed_tools: z.array(z.string().min(1)).optional(),
+    agent_env: z.array(z.string().regex(ENV_VAR_NAME_PATTERN)).min(1).optional(),
     tools: nodeToolsZ.optional(),
     fail_soft: z.boolean().optional(),
+    on_fail: z.enum(NODE_ON_FAIL).optional(),
+    route_by: z.enum(ROUTE_BY).optional(),
+    permissions: nodePermissionsZ.optional(),
+    outputs: z.array(safeOutputDeclarationZ).min(1).optional(),
     rules: nodeSourcesZ.optional(),
     context: nodeSourcesZ.optional(),
     eval: z.array(evaluatorZ).min(1).optional(),
@@ -290,10 +487,90 @@ export const edgeZ = z
   .object({
     from: z.string().min(1),
     to: z.string().min(1),
-    when: z.string().optional(),
-    max_iterations: z.number().int().min(1).optional(),
+    // Natural language (the harness picks the edge) or `{ expr }`, a
+    // deterministic expression sweny evaluates itself (#461). One or the other.
+    when: z.union([z.string(), z.object({ expr: z.string().min(1).max(WHEN_EXPR_MAX_LENGTH) }).strict()]).optional(),
+    description: z.string().min(1).optional(),
+    max_iterations: z.number().int().min(1).max(EDGE_MAX_ITERATIONS_CEILING).optional(),
   })
   .strict();
+
+/**
+ * The child workflow a map node runs, written inline (#575): a workflow
+ * whose id and name default to the map node's. Its nodes are agent nodes:
+ * a child workflow may not contain a map.
+ */
+export const childWorkflowZ = z
+  .object({
+    id: z.string().min(1).optional(),
+    name: z.string().min(1).optional(),
+    description: z.string().optional(),
+    spec_version: z
+      .string()
+      .regex(/^[1-9]\d*$/, "spec_version must be a positive integer string")
+      .optional(),
+    entry: z.string().min(1),
+    nodes: z.record(z.string(), nodeZ),
+    edges: z.array(edgeZ),
+    skills: z.record(z.string(), skillDefinitionZ).optional(),
+    rules: z.array(sourceZ).optional(),
+    context: z.array(sourceZ).optional(),
+    model: z.string().min(1).optional(),
+    judge_model: z.string().min(1).optional(),
+    budget: budgetZ.optional(),
+    context_mode: z.enum(CONTEXT_MODES).optional(),
+    inputs: workflowInputsZ.optional(),
+    permissions: nodePermissionsZ.optional(),
+  })
+  .strict();
+
+/**
+ * A `kind: map` node (spec v3, #575): one complete, read-only child run per
+ * item. No instruction and no skills of its own (`skills` may only be empty).
+ * Cross-field rules (exactly one of `over` / `items`, paths, keys,
+ * `min_success` with `collect`) are checked by `validateWorkflow`.
+ */
+export const mapNodeZ = z
+  .object({
+    kind: z.literal("map"),
+    name: z.string().min(1),
+    skills: z.array(z.string()).max(0, "a map node has no skills; its child workflow's nodes declare them").default([]),
+    on_fail: z.enum(NODE_ON_FAIL).optional(),
+    over: z.string().min(1).optional(),
+    items: z.array(z.unknown()).optional(),
+    key: z.string().min(1),
+    workflow: z.union([z.string().min(1), childWorkflowZ]),
+    result: z.string().min(1),
+    with: z.record(z.string().min(1), z.string().min(1)).optional(),
+    concurrency: z.number().int().min(1).max(MAP_CONCURRENCY_CEILING).optional(),
+    max_items: z.number().int().min(1).max(MAP_MAX_ITEMS_CEILING).optional(),
+    on_item_fail: z.enum(MAP_ON_ITEM_FAIL).optional(),
+    min_success: z.union([z.literal("all"), z.number().int().min(1)]).optional(),
+    on_empty: z.enum(MAP_ON_EMPTY).optional(),
+    item_budget: budgetZ.optional(),
+    isolation: z.enum(MAP_ISOLATION).optional(),
+  })
+  .strict();
+
+/** Any workflow node: an agent node (no `kind`, or `kind: agent`) or a map node (`kind: map`). */
+export const workflowNodeZ = z.discriminatedUnion("kind", [nodeZ, mapNodeZ]);
+
+/** A node as `workflowZ` parses it: an agent node or a map node (spec v3). */
+export type ParsedWorkflowNode = z.infer<typeof workflowNodeZ>;
+/** An agent node as `workflowZ` parses it. */
+export type ParsedAgentNode = z.infer<typeof nodeZ>;
+/** A map node as `workflowZ` parses it. */
+export type ParsedMapNode = z.infer<typeof mapNodeZ>;
+
+/**
+ * Narrow a node to an agent node (#575). Since spec v3 a raw `workflowZ`
+ * parse types each node as agent | map, so agent-only fields (`instruction`,
+ * `rules`, `model`, ...) need the narrowing first; `parseWorkflow` returns a
+ * `Workflow` instead. Works on parsed nodes and on `Node` alike.
+ */
+export function isAgentNode<N extends { kind?: string }>(node: N): node is Exclude<N, { kind: "map" }> {
+  return node.kind !== "map";
+}
 
 /**
  * Workflow type discriminator. Cloud uses this to route runs to a
@@ -323,17 +600,26 @@ export const workflowZ = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   description: z.string().default(""),
+  spec_version: z
+    .string()
+    .regex(/^[1-9]\d*$/, "spec_version must be a positive integer string")
+    .optional(),
   workflow_type: workflowTypeZ.optional(),
-  nodes: z.record(nodeZ),
+  nodes: z.record(z.string(), workflowNodeZ),
   edges: z.array(edgeZ),
   entry: z.string().min(1),
-  skills: z.record(skillDefinitionZ).default({}),
+  skills: z.record(z.string(), skillDefinitionZ).default({}),
   rules: z.array(sourceZ).optional(),
   context: z.array(sourceZ).optional(),
   judge_model: z.string().min(1).optional(),
   model: z.string().min(1).optional(),
   judge_budget: z.number().int().min(0).optional(),
+  budget: budgetZ.optional(),
+  decider: deciderZ.optional(),
+  context_mode: z.enum(CONTEXT_MODES).optional(),
   inputs: workflowInputsZ.optional(),
+  permissions: nodePermissionsZ.optional(),
+  safe_outputs: safeOutputsPolicyZ.optional(),
 });
 
 const LEGACY_VERIFY_MESSAGE =
@@ -368,10 +654,13 @@ export function preflightLegacyVerify(raw: unknown): void {
   }
 }
 
-/** Parse + validate a raw object as a Workflow. Throws on invalid input. */
-export function parseWorkflow(raw: unknown) {
+/**
+ * Parse + validate a raw object as a Workflow. Throws on invalid input. A
+ * map node (spec v3) parses to a `Node` with its map fields and no instruction.
+ */
+export function parseWorkflow(raw: unknown): Workflow {
   preflightLegacyVerify(raw);
-  return workflowZ.parse(raw);
+  return workflowZ.parse(raw) as Workflow;
 }
 
 // ─── Structural Validation ───────────────────────────────────────
@@ -387,9 +676,40 @@ export interface WorkflowError {
     | "UNBOUNDED_CYCLE"
     | "AMBIGUOUS_EDGES"
     | "UNSUPPORTED_EVAL_POLICY"
-    | "INVALID_INLINE_SKILL";
+    | "DUPLICATE_EVALUATOR"
+    | "INVALID_INLINE_SKILL"
+    | "EDGE_ITERATIONS_EXCEEDED"
+    | "RETRY_MAX_EXCEEDED"
+    | "PERMISSION_CEILING"
+    | "PERMISSION_ALLOW_READ"
+    | "AGENT_ENV_READ_ONLY"
+    | "BUDGET_CEILING"
+    | "OUTPUT_NOT_ALLOWED"
+    | "DUPLICATE_OUTPUT"
+    | "UNSUPPORTED_OUTPUT"
+    | "INVALID_WHEN_EXPRESSION"
+    | "MIXED_EDGE_CONDITIONS"
+    | "DUPLICATE_EDGE"
+    | "INVALID_MAP";
   message: string;
   nodeId?: string;
+}
+
+/**
+ * A finding that does not stop the workflow loading (#573): something that
+ * works today and is deprecated. `OUTPUT_SCHEMA_FALLBACK`: a node's `output`
+ * schema does not compile, so its output keeps the pre-#573 top-level check;
+ * a future minor will refuse to load it.
+ */
+export interface WorkflowWarning {
+  code: "OUTPUT_SCHEMA_FALLBACK";
+  message: string;
+  nodeId: string;
+}
+
+export interface ValidateWorkflowOptions {
+  /** Receives warning-level findings. They never appear in the returned errors. */
+  warnings?: WorkflowWarning[];
 }
 
 /**
@@ -407,18 +727,49 @@ export interface WorkflowError {
  * returns null when it reaches one, ending the workflow cleanly.
  */
 export function validateWorkflow(
-  workflow: Workflow | z.infer<typeof workflowZ>,
+  input: Workflow | z.infer<typeof workflowZ>,
   knownSkills?: Set<string>,
+  options: ValidateWorkflowOptions = {},
 ): WorkflowError[] {
+  // A parsed workflow's nodes are agent or map nodes; both are a `Node` (map fields optional).
+  const workflow = input as Workflow;
   const errors: WorkflowError[] = [];
   const nodeIds = new Set(Object.keys(workflow.nodes));
+  const entryExists = nodeIds.has(workflow.entry);
 
   // Entry must exist
-  if (!nodeIds.has(workflow.entry)) {
+  if (!entryExists) {
     errors.push({
       code: "MISSING_ENTRY",
       message: `Entry node "${workflow.entry}" does not exist`,
     });
+  }
+
+  // Adjacency over real nodes, built once (O(nodes + edges)) so reachability
+  // and cycle detection stay linear on large graphs.
+  const outAll = new Map<string, string[]>();
+  const outUnbounded = new Map<string, string[]>();
+  const push = (m: Map<string, string[]>, k: string, v: string) => {
+    const l = m.get(k);
+    if (l) l.push(v);
+    else m.set(k, [v]);
+  };
+
+  // One edge per (from, to) pair (#357). A route picks a target node, so two
+  // edges to the same target would make their conditions ambiguous (which
+  // one's max_iterations counts, which one's condition the router saw). Write
+  // one edge whose condition covers both cases instead.
+  const seenPairs = new Set<string>();
+  for (const edge of workflow.edges) {
+    const key = JSON.stringify([edge.from, edge.to]);
+    if (seenPairs.has(key)) {
+      errors.push({
+        code: "DUPLICATE_EDGE",
+        message: `More than one edge from "${edge.from}" to "${edge.to}"; merge them into one edge (combine the conditions with OR)`,
+        nodeId: edge.from,
+      });
+    }
+    seenPairs.add(key);
   }
 
   // Edge targets must exist
@@ -444,6 +795,17 @@ export function validateWorkflow(
         nodeId: edge.from,
       });
     }
+    if (edge.max_iterations != null && edge.max_iterations > EDGE_MAX_ITERATIONS_CEILING) {
+      errors.push({
+        code: "EDGE_ITERATIONS_EXCEEDED",
+        message: `Edge from "${edge.from}" to "${edge.to}" declares max_iterations ${edge.max_iterations}, above the ceiling of ${EDGE_MAX_ITERATIONS_CEILING}`,
+        nodeId: edge.from,
+      });
+    }
+    if (nodeIds.has(edge.from) && nodeIds.has(edge.to)) {
+      push(outAll, edge.from, edge.to);
+      if (!edge.max_iterations && edge.from !== edge.to) push(outUnbounded, edge.from, edge.to);
+    }
   }
 
   // Edge determinism: a node with two or more out-edges that have no `when`
@@ -457,9 +819,7 @@ export function validateWorkflow(
   for (const edge of workflow.edges) {
     if (!nodeIds.has(edge.from)) continue;
     if (edge.when) continue;
-    const list = unconditionalByNode.get(edge.from) ?? [];
-    list.push(edge.to);
-    unconditionalByNode.set(edge.from, list);
+    push(unconditionalByNode, edge.from, edge.to);
   }
   for (const [from, targets] of unconditionalByNode) {
     if (targets.length > 1) {
@@ -471,61 +831,126 @@ export function validateWorkflow(
     }
   }
 
-  // Don't check reachability if there are structural errors
-  if (errors.length > 0) return errors;
-
-  // Reachability: BFS from entry
-  const visited = new Set<string>();
-  const queue: string[] = [workflow.entry];
-  while (queue.length > 0) {
-    const id = queue.shift()!;
-    if (visited.has(id)) continue;
-    visited.add(id);
-    for (const edge of workflow.edges) {
-      if (edge.from === id && !visited.has(edge.to)) {
-        queue.push(edge.to);
+  // Deterministic `when` expressions (#461). Every path must name a declared
+  // output field of the edge's source node or one of its ancestors, so a typo
+  // is a load error rather than a branch that never fires. A node routes on
+  // expressions or on natural language, never both: a mixed node would hand
+  // the expression edges to the model and lose the determinism the author
+  // asked for.
+  const ancestorsCache = new Map<string, Set<string>>();
+  const inAll = new Map<string, string[]>();
+  for (const [from, tos] of outAll) for (const to of tos) push(inAll, to, from);
+  const ancestorsOf = (id: string): Set<string> => {
+    let seen = ancestorsCache.get(id);
+    if (seen) return seen;
+    seen = new Set<string>([id]);
+    const queue = [id];
+    for (let i = 0; i < queue.length; i++) {
+      for (const from of inAll.get(queue[i]) ?? []) {
+        if (!seen.has(from)) {
+          seen.add(from);
+          queue.push(from);
+        }
       }
+    }
+    ancestorsCache.set(id, seen);
+    return seen;
+  };
+  // A map node's output is derived (#575), so expressions can route on its counts.
+  const outputs = Object.fromEntries(Object.entries(withMapOutputs(workflow).nodes).map(([id, n]) => [id, n.output]));
+  const conditionKinds = new Map<string, { expr: number; nl: number }>();
+  for (const edge of workflow.edges) {
+    if (!nodeIds.has(edge.from) || !edge.when) continue;
+    const kinds = conditionKinds.get(edge.from) ?? { expr: 0, nl: 0 };
+    conditionKinds.set(edge.from, kinds);
+    if (!isWhenExpression(edge.when)) {
+      kinds.nl++;
+      continue;
+    }
+    kinds.expr++;
+    const problems = checkExpression(edge.when.expr, {
+      from: edge.from,
+      ancestors: ancestorsOf(edge.from),
+      outputs,
+    });
+    for (const problem of problems) {
+      errors.push({
+        code: "INVALID_WHEN_EXPRESSION",
+        message: `Edge "${edge.from}" -> "${edge.to}": ${problem}`,
+        nodeId: edge.from,
+      });
+    }
+  }
+  for (const [from, kinds] of conditionKinds) {
+    if (kinds.expr > 0 && kinds.nl > 0) {
+      errors.push({
+        code: "MIXED_EDGE_CONDITIONS",
+        message: `Node "${from}" mixes expression and natural-language 'when' conditions on its out-edges; use one kind per node (an unconditional default edge is fine with either)`,
+        nodeId: from,
+      });
     }
   }
 
-  for (const nodeId of nodeIds) {
-    if (!visited.has(nodeId)) {
-      errors.push({
-        code: "UNREACHABLE_NODE",
-        message: `Node "${nodeId}" is unreachable from entry "${workflow.entry}"`,
-        nodeId,
-      });
+  // Reachability: BFS from entry. Skipped only when the entry is missing
+  // (every node would be reported, which is noise). All other diagnostics
+  // accumulate so one pass reports every structural problem.
+  if (entryExists) {
+    const visited = new Set<string>([workflow.entry]);
+    const queue: string[] = [workflow.entry];
+    for (let i = 0; i < queue.length; i++) {
+      for (const to of outAll.get(queue[i]) ?? []) {
+        if (!visited.has(to)) {
+          visited.add(to);
+          queue.push(to);
+        }
+      }
+    }
+    for (const nodeId of nodeIds) {
+      if (!visited.has(nodeId)) {
+        errors.push({
+          code: "UNREACHABLE_NODE",
+          message: `Node "${nodeId}" is unreachable from entry "${workflow.entry}"`,
+          nodeId,
+        });
+      }
     }
   }
 
   // Detect unbounded cycles: the graph with max_iterations edges removed must be acyclic.
   // If removing bounded edges still leaves a cycle, it can loop forever.
-  const unboundedEdges = workflow.edges.filter((e) => !e.max_iterations && e.from !== e.to);
-  // DFS-based cycle detection on the unbounded subgraph
+  // Iterative DFS with an explicit stack so a deep chain cannot overflow the
+  // call stack (#326).
   const WHITE = 0,
     GRAY = 1,
     BLACK = 2;
   const color = new Map<string, number>();
   for (const id of nodeIds) color.set(id, WHITE);
 
-  function dfs(node: string): string | null {
-    color.set(node, GRAY);
-    for (const e of unboundedEdges) {
-      if (e.from !== node) continue;
-      const c = color.get(e.to);
-      if (c === GRAY) return e.to; // back-edge found → cycle
+  const findCycle = (start: string): string | null => {
+    const stack: Array<{ node: string; i: number }> = [{ node: start, i: 0 }];
+    color.set(start, GRAY);
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1];
+      const outs = outUnbounded.get(top.node) ?? [];
+      if (top.i >= outs.length) {
+        color.set(top.node, BLACK);
+        stack.pop();
+        continue;
+      }
+      const to = outs[top.i++];
+      const c = color.get(to);
+      if (c === GRAY) return to; // back-edge found → cycle
       if (c === WHITE) {
-        const cycle = dfs(e.to);
-        if (cycle) return cycle;
+        color.set(to, GRAY);
+        stack.push({ node: to, i: 0 });
       }
     }
-    color.set(node, BLACK);
     return null;
-  }
+  };
 
   for (const id of nodeIds) {
     if (color.get(id) === WHITE) {
-      const cycleNode = dfs(id);
+      const cycleNode = findCycle(id);
       if (cycleNode) {
         errors.push({
           code: "UNBOUNDED_CYCLE",
@@ -533,6 +958,36 @@ export function validateWorkflow(
           nodeId: cycleNode,
         });
       }
+    }
+  }
+
+  // Retry ceiling for workflows that never went through zod (library callers,
+  // the e2e batch runner). Mirrors nodeRetryZ so every path enforces it (#325).
+  for (const [nodeId, node] of Object.entries(workflow.nodes)) {
+    const max = node.retry?.max;
+    if (max != null && max > NODE_RETRY_MAX_CEILING) {
+      errors.push({
+        code: "RETRY_MAX_EXCEEDED",
+        message: `Node "${nodeId}" declares retry.max ${max}, above the ceiling of ${NODE_RETRY_MAX_CEILING}`,
+        nodeId,
+      });
+    }
+  }
+
+  // Output schemas compile with the validator the executor checks outputs
+  // with (#573). One that does not compile still loads, as it did before: a
+  // warning, and the node keeps the pre-#573 top-level check. Deprecated.
+  for (const [nodeId, node] of Object.entries(workflow.nodes)) {
+    const why = outputSchemaError(node.output);
+    if (why !== undefined) {
+      options.warnings?.push({
+        code: "OUTPUT_SCHEMA_FALLBACK",
+        message:
+          `Node "${nodeId}" declares an output schema the validator cannot compile (${why}). ` +
+          `Its output gets only the old top-level check (required fields, top-level types and enums). ` +
+          `Deprecated: a future minor will refuse to load this workflow; fix the schema or name its draft in $schema.`,
+        nodeId,
+      });
     }
   }
 
@@ -554,13 +1009,199 @@ export function validateWorkflow(
     }
   }
 
-  // Inline skill definitions must have instruction or mcp
+  // Evaluator names are a node's eval keys: results, retry preambles, routes
+  // (`node.evals.<name>.pass`) and the required-tool repair look a verdict up
+  // by name, so two evaluators with one name would make that lookup ambiguous.
+  for (const [nodeId, node] of Object.entries(workflow.nodes)) {
+    const seen = new Set<string>();
+    for (const e of node.eval ?? []) {
+      if (seen.has(e.name)) {
+        errors.push({
+          code: "DUPLICATE_EVALUATOR",
+          message: `Node "${nodeId}" declares two evaluators named "${e.name}"; evaluator names must be unique within a node`,
+          nodeId,
+        });
+      }
+      seen.add(e.name);
+    }
+  }
+
+  // Inline skills need usage instructions; the engine server name is reserved.
   for (const [skillId, def] of Object.entries(workflow.skills ?? {})) {
-    if (!def.instruction && !def.mcp) {
+    if (!def.instruction?.trim()) {
       errors.push({
         code: "INVALID_INLINE_SKILL",
-        message: `Inline skill "${skillId}" must provide at least instruction or mcp`,
+        message: `Inline skill "${skillId}" must provide a non-empty instruction`,
       });
+    }
+    if (skillId === "sweny-core" && def.mcp) {
+      errors.push({
+        code: "INVALID_INLINE_SKILL",
+        message: `Skill "sweny-core" is reserved for the engine MCP server; use a different skill ID`,
+      });
+    }
+  }
+
+  // Permissions and safe outputs (#365). The workflow's `permissions` and
+  // `safe_outputs.allow` are a ceiling every node inherits.
+  const wfAccess = typeof workflow.permissions === "string" ? workflow.permissions : workflow.permissions?.access;
+  // #608: the same rule as a node's `allow`. A workflow that declares read is a
+  // ceiling, so it grants no built-in to any node. With no declared access, a
+  // node may still declare write and use the workflow's allow.
+  const wfAllow = typeof workflow.permissions === "object" ? workflow.permissions.allow : undefined;
+  if ((wfAllow?.length ?? 0) > 0 && wfAccess === "read") {
+    errors.push({
+      code: "PERMISSION_ALLOW_READ",
+      message:
+        `The workflow allows [${wfAllow!.join(", ")}] but its permissions are read, ` +
+        `and a read workflow grants no built-in beyond reading. Remove allow, or make the workflow permissions: write.`,
+    });
+  }
+  const allowedOutputs = workflow.safe_outputs?.allow;
+  const specVersion = effectiveSpecVersion(workflow);
+  // Approval bundles (#576) are spec v3: an older sweny would ignore the key and send.
+  if (workflow.safe_outputs?.approval !== undefined && specVersion < 3) {
+    errors.push({
+      code: "UNSUPPORTED_OUTPUT",
+      message: `safe_outputs.approval needs spec_version "3"; this workflow runs as spec_version "${specVersion}"`,
+    });
+  }
+  for (const [nodeId, node] of Object.entries(workflow.nodes)) {
+    const nodeAccess = typeof node.permissions === "string" ? node.permissions : node.permissions?.access;
+    if (wfAccess === "read" && nodeAccess === "write") {
+      errors.push({
+        code: "PERMISSION_CEILING",
+        message: `Node "${nodeId}" asks for permissions write, above the workflow's permissions read`,
+        nodeId,
+      });
+    }
+    // #608: `allow` opts a write node into a built-in; a read node gets none.
+    const allowed = typeof node.permissions === "object" ? node.permissions.allow : undefined;
+    if ((allowed?.length ?? 0) > 0 && resolveNodePermissions(node, workflow).access === "read") {
+      errors.push({
+        code: "PERMISSION_ALLOW_READ",
+        message:
+          `Node "${nodeId}" allows [${allowed!.join(", ")}] but its permissions are read, ` +
+          `and a read node gets no built-in beyond reading. Remove allow, or make the node permissions: write.`,
+        nodeId,
+      });
+    }
+    // A read-only node's agent never holds a credential: a filesystem mount
+    // does not stop an API write (security review 2026-09-30).
+    if ((node.agent_env?.length ?? 0) > 0 && resolveNodePermissions(node, workflow).access === "read") {
+      errors.push({
+        code: "AGENT_ENV_READ_ONLY",
+        message:
+          `Node "${nodeId}" grants agent_env [${node.agent_env!.join(", ")}] but its permissions are read. ` +
+          `A read-only node's agent never holds a credential; its skill tools already have them. ` +
+          `Remove agent_env, or make the node permissions: write.`,
+        nodeId,
+      });
+    }
+    // Budgets (#449): the workflow's `budget` is the ceiling for every node.
+    const wfBudget = workflow.budget;
+    const nodeBudget = node.budget;
+    if (wfBudget && nodeBudget) {
+      if (wfBudget.tokens !== undefined && nodeBudget.tokens !== undefined && nodeBudget.tokens > wfBudget.tokens) {
+        errors.push({
+          code: "BUDGET_CEILING",
+          message: `Node "${nodeId}" declares budget.tokens ${nodeBudget.tokens}, above the workflow's budget.tokens ${wfBudget.tokens}`,
+          nodeId,
+        });
+      }
+      if (
+        wfBudget.cost_usd !== undefined &&
+        nodeBudget.cost_usd !== undefined &&
+        nodeBudget.cost_usd > wfBudget.cost_usd
+      ) {
+        errors.push({
+          code: "BUDGET_CEILING",
+          message: `Node "${nodeId}" declares budget.cost_usd ${nodeBudget.cost_usd}, above the workflow's budget.cost_usd ${wfBudget.cost_usd}`,
+          nodeId,
+        });
+      }
+    }
+    const seenTypes = new Set<string>();
+    for (const out of node.outputs ?? []) {
+      if (seenTypes.has(out.type)) {
+        errors.push({
+          code: "DUPLICATE_OUTPUT",
+          message: `Node "${nodeId}" declares output "${out.type}" more than once; merge them into one entry`,
+          nodeId,
+        });
+      }
+      seenTypes.add(out.type);
+      if (allowedOutputs && !allowedOutputs.includes(out.type)) {
+        errors.push({
+          code: "OUTPUT_NOT_ALLOWED",
+          message: `Node "${nodeId}" declares output "${out.type}", outside the workflow's safe_outputs.allow [${allowedOutputs.join(", ")}]`,
+          nodeId,
+        });
+      }
+      if (out.via && !SAFE_OUTPUT_APPLIERS[out.via]?.includes(out.type)) {
+        const supported = Object.entries(SAFE_OUTPUT_APPLIERS)
+          .filter(([, types]) => types.includes(out.type))
+          .map(([id]) => id);
+        errors.push({
+          code: "UNSUPPORTED_OUTPUT",
+          message: `Node "${nodeId}" output "${out.type}" names via "${out.via}", which cannot apply it (supported: ${supported.join(", ")})`,
+          nodeId,
+        });
+      }
+      if (out.number !== undefined && out.type !== "comment" && out.type !== "label" && out.type !== "issue_state") {
+        errors.push({
+          code: "UNSUPPORTED_OUTPUT",
+          message: `Node "${nodeId}" output "${out.type}" pins number, which only applies to comment, label and issue_state outputs`,
+          nodeId,
+        });
+      }
+      // Closing is destructive: an injected agent must not pick the issue. Only a
+      // reopen-only output may rely on the issue named in the request.
+      if (out.type === "issue_state" && out.state !== "reopen" && out.number === undefined) {
+        errors.push({
+          code: "UNSUPPORTED_OUTPUT",
+          message: `Node "${nodeId}" output "issue_state" can close issues, so it must pin number (a literal or { input: name }); only state: reopen may omit the pin`,
+          nodeId,
+        });
+      }
+      // Slack and email (#576): spec v3, and the destination is the declaration's, never the agent's.
+      if (SAFE_OUTPUT_PINNED_TARGET.includes(out.type)) {
+        if (specVersion < 3) {
+          errors.push({
+            code: "UNSUPPORTED_OUTPUT",
+            message: `Node "${nodeId}" output "${out.type}" needs spec_version "3"; this workflow runs as spec_version "${specVersion}"`,
+            nodeId,
+          });
+        }
+        if (out.target === undefined) {
+          errors.push({
+            code: "UNSUPPORTED_OUTPUT",
+            message: `Node "${nodeId}" output "${out.type}" must pin target (a literal or { input: name }): the agent never picks where a message goes`,
+            nodeId,
+          });
+        }
+      }
+      if (out.state !== undefined && out.type !== "issue_state") {
+        errors.push({
+          code: "UNSUPPORTED_OUTPUT",
+          message: `Node "${nodeId}" output "${out.type}" sets state, which only applies to issue_state outputs`,
+          nodeId,
+        });
+      }
+    }
+  }
+
+  // Map nodes (spec v3, #575): their own fields, then the child workflow as a
+  // workflow of its own, every problem prefixed with the map node.
+  for (const [nodeId, node] of Object.entries(workflow.nodes)) {
+    if (!isMapNode(node)) continue;
+    for (const message of mapNodeProblems(workflow, nodeId, effectiveSpecVersion(workflow))) {
+      errors.push({ code: "INVALID_MAP", message, nodeId });
+    }
+    const child = childWorkflowOf(workflow, nodeId);
+    if (!child) continue;
+    for (const e of validateWorkflow(child, knownSkills, options)) {
+      errors.push({ code: e.code, message: `Map node "${nodeId}" child workflow: ${e.message}`, nodeId });
     }
   }
 
@@ -634,6 +1275,84 @@ export const workflowJsonSchema = {
   additionalProperties: true,
   $defs: {
     Source: sourceJsonSchema,
+    AgentNodeRules: {
+      required: ["instruction"],
+      properties: { kind: { const: "agent" } },
+      not: {
+        anyOf: [
+          { required: ["over"] },
+          { required: ["items"] },
+          { required: ["key"] },
+          { required: ["workflow"] },
+          { required: ["result"] },
+          { required: ["with"] },
+          { required: ["concurrency"] },
+          { required: ["max_items"] },
+          { required: ["on_item_fail"] },
+          { required: ["min_success"] },
+          { required: ["on_empty"] },
+          { required: ["item_budget"] },
+          { required: ["isolation"] },
+        ],
+      },
+    },
+    MapNodeRules: {
+      required: ["kind", "name", "key", "workflow", "result"],
+      properties: { skills: { maxItems: 0 } },
+      not: {
+        anyOf: [
+          { required: ["instruction"] },
+          { required: ["output"] },
+          { required: ["max_turns"] },
+          { required: ["budget"] },
+          { required: ["disallowed_tools"] },
+          { required: ["agent_env"] },
+          { required: ["tools"] },
+          { required: ["fail_soft"] },
+          { required: ["route_by"] },
+          { required: ["permissions"] },
+          { required: ["outputs"] },
+          { required: ["rules"] },
+          { required: ["context"] },
+          { required: ["eval"] },
+          { required: ["eval_policy"] },
+          { required: ["judge_model"] },
+          { required: ["model"] },
+          { required: ["requires"] },
+          { required: ["retry"] },
+        ],
+      },
+    },
+    ChildWorkflow: {
+      type: "object",
+      description:
+        "A child workflow written inline in a map node: a workflow whose id and name default to the map node's.",
+      required: ["entry", "nodes", "edges"],
+      additionalProperties: false,
+      properties: {
+        id: { type: "string", minLength: 1 },
+        name: { type: "string", minLength: 1 },
+        description: { type: "string" },
+        spec_version: { type: "string", pattern: "^[1-9][0-9]*$" },
+        entry: { type: "string", minLength: 1 },
+        nodes: {
+          type: "object",
+          additionalProperties: {
+            allOf: [{ $ref: "#/properties/nodes/additionalProperties" }, { properties: { kind: { const: "agent" } } }],
+          },
+        },
+        edges: { $ref: "#/properties/edges" },
+        skills: { $ref: "#/properties/skills" },
+        rules: { type: "array", items: { $ref: "#/$defs/Source" } },
+        context: { type: "array", items: { $ref: "#/$defs/Source" } },
+        model: { type: "string", minLength: 1 },
+        judge_model: { type: "string", minLength: 1 },
+        budget: { $ref: "#/$defs/Budget" },
+        context_mode: { type: "string", enum: [...CONTEXT_MODES] },
+        inputs: { $ref: "#/properties/inputs" },
+        permissions: { $ref: "#/$defs/Permissions" },
+      },
+    },
     NodeSources: {
       oneOf: [
         { type: "array", items: { $ref: "#/$defs/Source" } },
@@ -682,6 +1401,38 @@ export const workflowJsonSchema = {
             no_tool_called: { type: "array", items: { type: "string", minLength: 1 }, minItems: 1 },
             output_required: { type: "array", items: { type: "string", minLength: 1 }, minItems: 1 },
             output_matches: { type: "array", items: { $ref: "#/$defs/OutputMatch" }, minItems: 1 },
+            output_grounded: {
+              type: "object",
+              description:
+                "function only. Every id and URL in the output must appear in the node's successful read-tool outputs, its instruction, the workflow input or prior nodes' context.",
+              additionalProperties: false,
+              properties: {
+                paths: { type: "array", items: { type: "string", minLength: 1 }, minItems: 1 },
+                ids: { type: "array", items: { type: "string", minLength: 1 }, minItems: 1 },
+                patterns: { type: "array", items: { type: "string", minLength: 1 } },
+                allow: { type: "array", items: { type: "string", minLength: 1 }, minItems: 1 },
+                tools: { type: "array", items: { type: "string", minLength: 1 }, minItems: 1 },
+                inputs: { type: "boolean" },
+                context: { type: "boolean" },
+                stale: { type: "boolean" },
+                quotes: {
+                  type: "array",
+                  minItems: 1,
+                  description: "Values that must appear verbatim in a tool's output.",
+                  items: {
+                    type: "object",
+                    required: ["path"],
+                    additionalProperties: false,
+                    properties: {
+                      path: { type: "string", minLength: 1 },
+                      tools: { type: "array", items: { type: "string", minLength: 1 }, minItems: 1 },
+                      whitespace: { type: "string", enum: ["exact", "trim", "collapse"] },
+                      min_length: { type: "integer", minimum: 1 },
+                    },
+                  },
+                },
+              },
+            },
           },
         },
         rubric: {
@@ -724,13 +1475,164 @@ export const workflowJsonSchema = {
             not: { required: ["rule"] },
           },
         },
+        {
+          // output_grounded reads the tool trace: function only.
+          if: { properties: { kind: { const: "value" } } },
+          then: { properties: { rule: { not: { required: ["output_grounded"] } } } },
+        },
       ],
+    },
+    Permissions: {
+      description:
+        "What a node's agent may do. 'read' runs it read-only: only access: read skill tools, no external skill MCP servers, no file-write, edit, fetch or subagent built-ins, and no shell (on Codex, a shell confined to its OS read-only sandbox). On the workflow it is the default and the ceiling for every node.",
+      oneOf: [
+        { type: "string", enum: [...NODE_ACCESS] },
+        {
+          type: "object",
+          additionalProperties: false,
+          minProperties: 1,
+          properties: {
+            access: { type: "string", enum: [...NODE_ACCESS] },
+            deny: {
+              type: "array",
+              items: { type: "string", enum: [...TOOL_CLASSES] },
+              minItems: 1,
+              description: "Built-in tool classes the agent must not have, compiled per harness.",
+            },
+            allow: {
+              type: "array",
+              items: { type: "string", enum: [...TOOL_CLASSES] },
+              minItems: 1,
+              description:
+                "Built-in tool classes a write node opts into beyond its default list (today only 'subagent' is left out by default). 'deny' wins; a read node may not allow any. A harness with no built-in of a class reports it.",
+            },
+            strict: {
+              type: "boolean",
+              description:
+                "Exclusive MCP (only the servers sweny injects), and refuse the node on a harness that cannot enforce the policy.",
+            },
+            native: {
+              type: "string",
+              enum: [...NODE_NATIVE],
+              description:
+                "'none' gives the agent no built-in tools and loads no settings, CLAUDE.md or skills from disk; only skill tools reach it. On the workflow it is a ceiling a node cannot lift. A harness that cannot honor it degrades, and refuses the node under strict.",
+            },
+          },
+        },
+      ],
+    },
+    Budget: {
+      type: "object",
+      additionalProperties: false,
+      minProperties: 1,
+      description:
+        "A spend ceiling. 'tokens' counts input plus output tokens as the harness reports them; 'cost_usd' is the harness-reported cost (never estimated). A crossing stops the agent and fails the node; the run halts.",
+      properties: {
+        tokens: { type: "integer", minimum: 1, description: "Max input plus output tokens." },
+        cost_usd: { type: "number", exclusiveMinimum: 0, description: "Max reported cost in USD." },
+      },
+    },
+    Decider: {
+      type: "object",
+      additionalProperties: false,
+      description:
+        "Decision model thresholds for the nodes that set route_by: decider. The provider (URL, model, key) comes only from operator config (.sweny.yml or SWENY_DECIDER_* env), never from the workflow; 'provider' and the removed 'mode' key are rejected.",
+      properties: {
+        min_confidence: {
+          type: "number",
+          minimum: DECIDER_CONFIDENCE_FLOOR,
+          maximum: 1,
+          default: DECIDER_MIN_CONFIDENCE,
+          description: "Accept the decider's answer only at or above this confidence.",
+        },
+        min_margin: {
+          type: "number",
+          minimum: DECIDER_MARGIN_FLOOR,
+          maximum: 1,
+          default: DECIDER_MIN_MARGIN,
+          description: "Accept it only when the top label leads the runner-up by at least this much.",
+        },
+      },
+    },
+    SafeOutput: {
+      type: "object",
+      required: ["type"],
+      additionalProperties: false,
+      properties: {
+        type: { type: "string", enum: [...SAFE_OUTPUT_TYPES] },
+        via: {
+          type: "string",
+          minLength: 1,
+          description: "Skill that applies the write. Default: the first node skill that supports the type.",
+        },
+        max: {
+          type: "integer",
+          minimum: 1,
+          maximum: SAFE_OUTPUT_MAX_CEILING,
+          description: "Max writes of this type from this node per run. Default 1.",
+        },
+        target: {
+          description:
+            "Pinned target (GitHub owner/repo, Linear team id, Slack channel id, email address), or { input: <name> } to take it from a run input. GitHub default: GITHUB_REPOSITORY. An output that pins number never takes its GitHub repository from the agent. slack_message and email must pin it.",
+          oneOf: [
+            { type: "string", minLength: 1 },
+            {
+              type: "object",
+              required: ["input"],
+              additionalProperties: false,
+              properties: { input: { type: "string", minLength: 1 } },
+            },
+          ],
+        },
+        title_prefix: {
+          type: "string",
+          minLength: 1,
+          maxLength: 64,
+          description: "Prepended to issue and PR titles that do not already start with it.",
+        },
+        labels: {
+          type: "array",
+          items: { type: "string", minLength: 1 },
+          minItems: 1,
+          description: "issue / pr: labels always added. label: the only labels the agent may add.",
+        },
+        expires: {
+          type: "string",
+          pattern: SAFE_OUTPUT_EXPIRES_PATTERN.source,
+          description: "Drop an intent older than this when the write stage runs (e.g. 30m, 2h, 7d).",
+        },
+        number: {
+          description:
+            "comment / label / issue_state: the only issue or PR this output may write to (GitHub number, Linear identifier), or { input: <name> } to pin it to a run input.",
+          oneOf: [
+            { type: "string", minLength: 1 },
+            { type: "integer", minimum: 1 },
+            {
+              type: "object",
+              required: ["input"],
+              additionalProperties: false,
+              properties: { input: { type: "string", minLength: 1 } },
+            },
+          ],
+        },
+        state: {
+          type: "string",
+          enum: [...SAFE_OUTPUT_STATES],
+          description: "issue_state: the one change this output may make (reopen or close). Default: either.",
+        },
+      },
     },
   },
   properties: {
     id: { type: "string", minLength: 1 },
     name: { type: "string", minLength: 1 },
     description: { type: "string" },
+    spec_version: {
+      type: "string",
+      pattern: "^[1-9][0-9]*$",
+      description:
+        "Workflow spec version as a positive integer string. Absent means 1. Version 2 is safe by default: a node that declares no permissions and no outputs, in a workflow that declares no permissions, is read-only. Version 1 files are migrated in memory on load, keeping write on such nodes with one warning each; newer than the CLI supports is refused. Version 3 adds map nodes (kind: map); version 2 files run unchanged. Run `sweny workflow upgrade <file>` to rewrite a file at the current version.",
+    },
     entry: { type: "string", minLength: 1, description: "ID of the entry node" },
     rules: {
       type: "array",
@@ -762,6 +1664,69 @@ export const workflowJsonSchema = {
       description:
         "Default execution model for every node. Overridable per-node. Free-text passthrough (no registry); resolved as node.model ?? workflow.model ?? executor default.",
     },
+    permissions: {
+      $ref: "#/$defs/Permissions",
+      description:
+        "Default and ceiling for every node's permissions. Absent: read (spec_version 2), write (spec_version 1).",
+    },
+    safe_outputs: {
+      type: "object",
+      description: "Workflow-level safe-output policy: the ceiling on output types and run-wide limits.",
+      additionalProperties: false,
+      properties: {
+        allow: {
+          type: "array",
+          items: { type: "string", enum: [...SAFE_OUTPUT_TYPES] },
+          minItems: 1,
+          description: "Output types any node may declare. Absent: all types.",
+        },
+        max: {
+          type: "integer",
+          minimum: 1,
+          maximum: SAFE_OUTPUT_MAX_CEILING,
+          description: "Total writes per run across all nodes.",
+        },
+        staged: { type: "boolean", description: "Preview every write and apply none." },
+        trusted_actors: {
+          type: "array",
+          items: { type: "string", minLength: 1 },
+          minItems: 1,
+          description: "GitHub logins whose runs may write.",
+        },
+        trusted_associations: {
+          type: "array",
+          items: { type: "string", enum: [...AUTHOR_ASSOCIATIONS] },
+          minItems: 1,
+          description: "Author associations (from the GitHub event payload) whose runs may write.",
+        },
+        screen: {
+          type: "boolean",
+          description:
+            "One model call that may veto the writes after every deterministic check. It can never authorize one.",
+        },
+        approval: {
+          type: "object",
+          required: ["required"],
+          additionalProperties: false,
+          description:
+            "spec_version 3: freeze every write into a bundle under the run's state dir; nothing is sent until `sweny publish <run> --approve`.",
+          properties: {
+            required: { type: "boolean", description: "Every write of the run waits for approval." },
+            expires: {
+              type: "string",
+              pattern: SAFE_OUTPUT_EXPIRES_PATTERN.source,
+              description: "How long a bundle stays publishable (e.g. 2h, 7d). Default 7d.",
+            },
+            approvers: {
+              type: "array",
+              items: { type: "string", minLength: 1 },
+              minItems: 1,
+              description: "Who may approve (local:<os user> on the CLI). Absent: any local user.",
+            },
+          },
+        },
+      },
+    },
     judge_budget: {
       type: "integer",
       minimum: 0,
@@ -769,6 +1734,22 @@ export const workflowJsonSchema = {
       // applies the soft-cap default at use-time. See judge_model above.
       description:
         "Soft cap on expected judge calls per workflow run. Executor warns at load time if exceeded; not a hard runtime cap in v1.",
+    },
+    budget: {
+      $ref: "#/$defs/Budget",
+      description:
+        "Spend ceiling for the whole run and for every node. A node's own budget may only narrow it. The CLI's --max-tokens and --max-cost tighten it further.",
+    },
+    decider: {
+      $ref: "#/$defs/Decider",
+      description:
+        "Thresholds for the decision model that decides the routes of route_by: decider nodes when confident. Default: 0.85 confidence, 0.2 margin.",
+    },
+    context_mode: {
+      type: "string",
+      enum: [...CONTEXT_MODES],
+      description:
+        "What prior results a node's prompt receives. bounded (default): only nodes it can depend on, and a schema'd node's declared fields instead of its free-text summary. full: every prior node's complete data.",
     },
     inputs: {
       type: "object",
@@ -863,9 +1844,86 @@ export const workflowJsonSchema = {
       type: "object",
       additionalProperties: {
         type: "object",
-        required: ["name", "instruction"],
+        // An agent node needs an instruction; a map node (kind: map, spec v3) a child workflow.
+        required: ["name"],
         additionalProperties: false,
+        if: { required: ["kind"], properties: { kind: { const: "map" } } },
+        then: { $ref: "#/$defs/MapNodeRules" },
+        else: { $ref: "#/$defs/AgentNodeRules" },
         properties: {
+          kind: {
+            type: "string",
+            enum: [...NODE_KINDS],
+            description:
+              "'agent' (default): one agent run. 'map' (spec_version 3): one complete, read-only child SWEny run per item, results keyed by item.",
+          },
+          over: {
+            type: "string",
+            minLength: 1,
+            description:
+              "Map nodes: path to the item array, input.<field> or <node>.<field>. Exactly one of over and items.",
+          },
+          items: { type: "array", description: "Map nodes: a literal item list. Exactly one of over and items." },
+          key: {
+            type: "string",
+            minLength: 1,
+            description:
+              "Map nodes: the item field whose value keys each item (unique, [A-Za-z0-9_-]{1,64}), or $index for the position.",
+          },
+          workflow: {
+            description:
+              "Map nodes: the child workflow each item runs, a file path (relative to this file) or an inline workflow. Its nodes run read-only and declare no outputs; it may not contain a map.",
+            oneOf: [{ type: "string", minLength: 1 }, { $ref: "#/$defs/ChildWorkflow" }],
+          },
+          result: {
+            type: "string",
+            minLength: 1,
+            description: "Map nodes: the child node whose output is the item's result.",
+          },
+          with: {
+            type: "object",
+            additionalProperties: { type: "string", minLength: 1 },
+            description:
+              "Map nodes: the only parent values a child receives, child input name -> input.<field> or <node>.<field>. A child's input is exactly { item, item_key, ...with }.",
+          },
+          concurrency: {
+            type: "integer",
+            minimum: 1,
+            maximum: MAP_CONCURRENCY_CEILING,
+            description: "Map nodes: children running at once. Default 4.",
+          },
+          max_items: {
+            type: "integer",
+            minimum: 1,
+            maximum: MAP_MAX_ITEMS_CEILING,
+            description: "Map nodes: more items than this fail the map before any spend. Default 50.",
+          },
+          on_item_fail: {
+            type: "string",
+            enum: [...MAP_ON_ITEM_FAIL],
+            description:
+              "Map nodes: 'fail_fast' (default) cancels the rest at the first failed item; 'collect' runs every item.",
+          },
+          min_success: {
+            description: "Map nodes, collect only: successes the map needs. Default all.",
+            oneOf: [{ const: "all" }, { type: "integer", minimum: 1 }],
+          },
+          on_empty: {
+            type: "string",
+            enum: [...MAP_ON_EMPTY],
+            description: "Map nodes: an empty item list 'succeed's (default) with empty results, or 'fail's.",
+          },
+          item_budget: {
+            $ref: "#/$defs/Budget",
+            description:
+              "Map nodes: spend ceiling for each child run. The workflow's budget caps all of them together.",
+          },
+          isolation: {
+            type: "string",
+            enum: [...MAP_ISOLATION],
+            description:
+              "Map nodes: what a child sees. 'inputs' (default): its item, its key and the with values, nothing else of the parent. Its skills' read tools still reach whatever their credentials can read.",
+          },
           name: { type: "string", minLength: 1 },
           instruction: { $ref: "#/$defs/Source", description: "Natural language instruction for the AI model." },
           skills: {
@@ -882,16 +1940,28 @@ export const workflowJsonSchema = {
             minimum: 1,
             description: "Max AI model turns for this node. When absent, the executor's default applies.",
           },
+          budget: {
+            $ref: "#/$defs/Budget",
+            description:
+              "Spend ceiling for one visit to this node, retry attempts included. Never above the workflow's budget. Crossing it stops the agent and fails the node (fail_soft and on_fail: continue do not apply) and the run halts.",
+          },
           disallowed_tools: {
             type: "array",
             items: { type: "string", minLength: 1 },
             description:
-              "Built-in tool names the agent cannot use at this node (e.g. ['Bash']). Forwarded to the Claude Agent SDK's disallowedTools, which removes the tools from the model context entirely.",
+              "Built-in tool names the agent cannot use at this node, in the harness's own names (Claude Code: ['Bash']). Passed through to the harness: Claude Code removes them from the model context; Codex maps known names to tool classes and reports what it cannot deny as degraded. For portable workflows prefer tool classes in tools.deny.",
+          },
+          agent_env: {
+            type: "array",
+            items: { type: "string", pattern: ENV_VAR_NAME_PATTERN.source },
+            minItems: 1,
+            description:
+              "Secrets this node's agent process gets in its env. Skill tools run in sweny, so by default the agent never holds a skill credential (GITHUB_TOKEN, LINEAR_API_KEY, ...). Name one here only when the agent's own shell needs it: the agent can use it outside sweny's opinions (any API call, any push). Not allowed on a permissions: read node; withheld in a staged or dry run.",
           },
           tools: {
             type: "object",
             description:
-              "Per-node filter over skill-provided tools. 'allow' keeps only the listed skill tools; 'deny' removes the listed skill tools (applied after 'allow'). Filtered tools are never registered for the node's run. Absent field = all skill tools exposed. Complements disallowed_tools, which covers built-in agent tools only.",
+              "Per-node filter over skill-provided tools. 'allow' keeps only the listed skill tools; 'deny' removes the listed skill tools (applied after 'allow'). Filtered tools are never registered for the node's run. Absent field = all skill tools exposed. A 'deny' entry that names a portable tool class (shell, write, edit, net, subagent) also denies that class of built-in agent tools on every harness.",
             additionalProperties: false,
             anyOf: [{ required: ["allow"] }, { required: ["deny"] }],
             properties: {
@@ -904,6 +1974,8 @@ export const workflowJsonSchema = {
                 type: "array",
                 items: { type: "string", minLength: 1 },
                 minItems: 1,
+                description:
+                  "Skill tool names to remove, and/or portable tool classes (shell, write, edit, net, subagent) to deny for built-in agent tools. Each harness enforces a class natively or reports it as degraded; under strict harness policy an unenforceable class refuses the node.",
               },
             },
           },
@@ -911,6 +1983,30 @@ export const workflowJsonSchema = {
             type: "boolean",
             description:
               "When true, an agent-level failure at this node (max turns, early termination, SDK error) is downgraded to success with fail_soft: true and the error preserved in data; routing proceeds with partial output. Eval failures are not softened. Default false.",
+          },
+          on_fail: {
+            type: "string",
+            enum: [...NODE_ON_FAIL],
+            description:
+              "What to do when this node finishes 'failed' (agent-level failure, or an eval failure that exhausted retries and was not softened by fail_soft). 'halt' (default) stops the workflow with the failure surfaced so a broken node never advances down a conditional edge; 'continue' preserves the legacy fall-through where routing proceeds from the failed node. Distinct from requires.on_fail (the pre-condition gate).",
+          },
+          route_by: {
+            type: "string",
+            enum: [...ROUTE_BY],
+            description:
+              "Who picks this node's natural-language route. 'agent' (default): the agent's route evaluation. 'decider': the operator's decision model first, the agent when it is not confident. Expressions always win over both; put safety conditions in expressions.",
+          },
+          permissions: {
+            $ref: "#/$defs/Permissions",
+            description:
+              "What this node's agent may do. Absent: read when the node declares outputs, else the workflow's permissions, else read (spec_version 2) or write (spec_version 1).",
+          },
+          outputs: {
+            type: "array",
+            items: { $ref: "#/$defs/SafeOutput" },
+            minItems: 1,
+            description:
+              "Typed write intents this node may emit with the emit_output tool. sweny applies them after the node, within the declared caps.",
           },
           rules: {
             $ref: "#/$defs/NodeSources",
@@ -973,7 +2069,7 @@ export const workflowJsonSchema = {
             required: ["max"],
             additionalProperties: false,
             properties: {
-              max: { type: "integer", minimum: 1 },
+              max: { type: "integer", minimum: 1, maximum: 10 },
               instruction: {
                 oneOf: [
                   { type: "string", minLength: 1 },
@@ -1005,10 +2101,37 @@ export const workflowJsonSchema = {
         properties: {
           from: { type: "string", minLength: 1 },
           to: { type: "string", minLength: 1 },
-          when: { type: "string", description: "Natural language condition. Claude evaluates at runtime." },
+          when: {
+            description:
+              "Condition for taking this edge. A string is natural language, evaluated at runtime by the workflow's harness. An object { expr } is a deterministic expression over prior nodes' declared output fields, evaluated by sweny with no model call.",
+            oneOf: [
+              { type: "string" },
+              {
+                type: "object",
+                required: ["expr"],
+                additionalProperties: false,
+                properties: {
+                  expr: {
+                    type: "string",
+                    minLength: 1,
+                    maxLength: WHEN_EXPR_MAX_LENGTH,
+                    description:
+                      "Boolean expression: == != < <= > >= in, && || !, exists, string/number/boolean/null literals, and node.field paths to declared output fields.",
+                  },
+                },
+              },
+            ],
+          },
+          description: {
+            type: "string",
+            minLength: 1,
+            description:
+              "The condition in natural language. For an { expr } edge, what the next rung reads when the expression cannot be evaluated because a field it needs is missing or invalid.",
+          },
           max_iterations: {
             type: "integer",
             minimum: 1,
+            maximum: EDGE_MAX_ITERATIONS_CEILING,
             description: "Max times this edge can be followed. Enables controlled retry loops.",
           },
         },
@@ -1019,14 +2142,18 @@ export const workflowJsonSchema = {
       description: "Inline skill definitions scoped to this workflow",
       additionalProperties: {
         type: "object",
-        // Fix #4: an inline skill must provide instruction, mcp, or both.
-        anyOf: [{ required: ["instruction"] }, { required: ["mcp"] }],
+        // Inline skills need usable instructions, including when they declare MCP.
+        required: ["instruction"],
         // Round 2: reject unknown keys to match Zod skillDefinitionZ.strict().
         additionalProperties: false,
         properties: {
           name: { type: "string" },
           description: { type: "string" },
-          instruction: { type: "string", description: "Natural language expertise injected into the node prompt" },
+          instruction: {
+            type: "string",
+            pattern: "\\S",
+            description: "Natural language expertise injected into the node prompt",
+          },
           mcp: {
             type: "object",
             description: "External MCP server definition",
@@ -1171,6 +2298,12 @@ export const skillJsonSchema = {
         input_schema: {
           type: "object",
           description: "JSON Schema defining the tool's input parameters.",
+        },
+        access: {
+          type: "string",
+          enum: [...TOOL_ACCESS],
+          description:
+            "Side-effect class: read (only reads) or write (creates, updates, deletes, posts, sends). Absent means write. Dry runs pass only read tools to nodes.",
         },
       },
     },

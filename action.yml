@@ -28,8 +28,24 @@ inputs:
     required: false
     default: "auto"
 
+  agent:
+    description: "Coding agent that runs the nodes: claude (default) or codex. codex needs openai-api-key and installs the Codex CLI (@openai/codex)."
+    required: false
+    default: "claude"
+  openai-api-key:
+    description: "OpenAI API key for agent: codex. Passed to Codex as CODEX_API_KEY."
+    required: false
+  codex-version:
+    description: "Version of @openai/codex to install when agent is codex. Defaults to the version sweny's Codex capability claims were tested against (TESTED_CODEX_VERSION in harness/codex.ts). sweny needs 0.159.0 or newer; a newer Codex runs with a warning. Set 'latest' to opt in to untested versions."
+    required: false
+    default: "0.159.2"
+  harness-policy:
+    description: "strict refuses a node whose policy the agent cannot enforce (for example tools.deny: [write] on codex); warn runs it and reports it in the receipt. Empty uses the CLI default, which is strict under GitHub Actions."
+    required: false
+    default: ""
+
   cli-version:
-    description: "Version of @sweny-ai/core to install (the package that ships the `sweny` CLI). Defaults to latest."
+    description: "Version of @sweny-ai/core to install (the package that ships the `sweny` CLI). On the v5 and v5.<version> tags this defaults to the exact core version that release was tested with; a branch ref such as @main defaults to latest. Set 'latest' to opt in to untested versions."
     required: false
     default: "latest"
 
@@ -43,13 +59,43 @@ inputs:
     required: false
     default: "."
 
-  dry-run:
-    description: "When 'true', execute until the first conditional routing decision and stop. Validates the workflow end-to-end without triggering downstream actions."
+  setup-only:
+    description: "When 'true', install and probe the agent and its sandbox, then stop without running the workflow or calling a model. For CI that proves a runner can host an agent."
     required: false
     default: "false"
 
+  dry-run:
+    description: "When 'true', run with read-only tools only: write tools, external MCP servers, and shell/file-edit tools are withheld, so nothing is created, posted, or sent (the PR comment and failure notification are skipped too). Stops at the first natural-language conditional edge."
+    required: false
+    default: "false"
+
+  timeout:
+    description: "Whole-run wall-clock budget in milliseconds, forwarded to `sweny workflow run --timeout`. Empty uses the CLI default (3600000 = 60 min). Use 0 for no wall-clock budget."
+    required: false
+    default: ""
+
+  max-steps:
+    description: "Hard cap on total node executions (including eval-failure retries), forwarded to `sweny workflow run --max-steps`. Empty uses the CLI default (200)."
+    required: false
+    default: ""
+
+  max-tokens:
+    description: "Run-wide token budget (input plus output tokens), forwarded to `sweny workflow run --max-tokens` only when set. The lowest of this and the workflow's `budget.tokens` wins. A crossing stops the agent, fails the node, and halts the run. Fails the step on a CLI too old to enforce it, so a cap is never silently dropped."
+    required: false
+    default: ""
+
+  max-cost:
+    description: "Run-wide cost budget in US dollars, forwarded to `sweny workflow run --max-cost` only when set. Uses harness-reported cost (never estimated). The lowest of this and the workflow's `budget.cost_usd` wins. Fails the step on a CLI too old to enforce it."
+    required: false
+    default: ""
+
   verbose:
     description: "When 'true', print each tool call's input and output inline. Truncated for readability; use the CLI's --stream flag locally for full untruncated NDJSON. Helpful for debugging a node that halts or fails."
+    required: false
+    default: "false"
+
+  show-output:
+    description: "When 'true', print the workflow's final answer in the job log. Off by default: in CI the CLI prints only the path of the saved answer (.sweny/runs/<run-id>/output.md), because job logs are often readable by more people than the repo's secrets. The answer is redacted either way. Forwarded as `--show-output` only when set."
     required: false
     default: "false"
 
@@ -72,6 +118,32 @@ inputs:
     required: false
     default: ""
 
+  pr-comment:
+    description: |
+      Post or update one sticky comment on the pull request with the run receipt,
+      a status-colored Mermaid DAG, and per-node status and duration. Metadata
+      only: no prompts, tool inputs, or model output. Only acts on pull_request
+      events (no-op on every other event). Uses the job's GITHUB_TOKEN, so the
+      job needs `permissions: pull-requests: write` (fork PRs get a read-only
+      token, so the post is skipped with a warning). A failed post warns and
+      never fails the job. Set to 'false' to opt out. Requires an @sweny-ai/core
+      version that supports `--comment-file`.
+    required: false
+    default: "true"
+
+  notify-on-failure:
+    description: |
+      Tell someone when the run fails or is refused, and only then. Set to
+      `issue` to open (or comment on) one sticky issue per workflow labelled
+      `sweny-failure` (the job needs `permissions: issues: write`), or to a
+      Slack incoming-webhook: pass the URL from a secret, or the NAME of an
+      env var on this step that holds it (for example SLACK_WEBHOOK_URL). Metadata only: workflow id, failed node ids, a
+      reason class (node_failed, crashed, did_not_start), and the run link.
+      Never error text or model output. A failed notification warns and never
+      fails the job. Empty (the default) sends nothing. Needs no CLI support.
+    required: false
+    default: ""
+
   cloud-token:
     description: "Project token (sweny_pk_...) enabling opt-in run reporting. Optional, and not currently available. Token minting is not yet exposed, so leaving this unset (the default) means no outbound reporting request is made. Equivalent to setting the SWENY_CLOUD_TOKEN env var; either form is accepted."
     required: false
@@ -79,20 +151,46 @@ inputs:
 runs:
   using: "composite"
   steps:
+    # Scope history before auth validation or dependency setup can fail. Step
+    # outputs belong to this invocation, including when this Action runs twice.
+    - name: Mark run start
+      id: run_start
+      if: ${{ inputs.setup-only != 'true' && inputs.notify-on-failure != '' }}
+      shell: bash
+      run: |
+        MARKER=$(mktemp "${RUNNER_TEMP}/sweny-run-start.XXXXXX")
+        printf 'marker=%s\n' "$MARKER" >> "$GITHUB_OUTPUT"
+
     - name: Validate auth inputs
       shell: bash
       env:
+        AGENT: ${{ inputs.agent }}
         HAS_OAUTH: ${{ inputs.claude-oauth-token != '' }}
         HAS_API_KEY: ${{ inputs.anthropic-api-key != '' }}
         HAS_AUTH_TOKEN: ${{ inputs.anthropic-auth-token != '' }}
+        HAS_OPENAI_KEY: ${{ inputs.openai-api-key != '' }}
       run: |
-        if [ "$HAS_OAUTH" != "true" ] && [ "$HAS_API_KEY" != "true" ] && [ "$HAS_AUTH_TOKEN" != "true" ]; then
-          echo "::error::Provide one of: claude-oauth-token, anthropic-api-key, or anthropic-auth-token"
-          exit 1
-        fi
+        case "${AGENT:-claude}" in
+          claude)
+            if [ "$HAS_OAUTH" != "true" ] && [ "$HAS_API_KEY" != "true" ] && [ "$HAS_AUTH_TOKEN" != "true" ]; then
+              echo "::error::Provide one of: claude-oauth-token, anthropic-api-key, or anthropic-auth-token"
+              exit 1
+            fi
+            ;;
+          codex)
+            if [ "$HAS_OPENAI_KEY" != "true" ]; then
+              echo "::error::agent: codex needs openai-api-key"
+              exit 1
+            fi
+            ;;
+          *)
+            echo "::error::agent must be claude or codex (got '$AGENT')"
+            exit 1
+            ;;
+        esac
 
     - name: Setup Node.js
-      uses: actions/setup-node@v7
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
       with:
         node-version: ${{ inputs.node-version }}
 
@@ -102,7 +200,129 @@ runs:
         CLI_VERSION: ${{ inputs.cli-version }}
       run: npm install -g "@sweny-ai/core@${CLI_VERSION}"
 
+    - name: Install Codex CLI
+      if: inputs.agent == 'codex'
+      shell: bash
+      env:
+        CODEX_VERSION: ${{ inputs.codex-version }}
+      run: |
+        npm install -g "@openai/codex@${CODEX_VERSION}"
+        codex --version
+
+    # Agent sandbox deps (#360). The Action runs every agent sandboxed by default
+    # (#599): SWENY_SANDBOX_DEFAULT=strict. Only the workflow's env (SWENY_SANDBOX
+    # on the step) can lower it; in CI the CLI refuses a lower value from the repo
+    # (.sweny.yml, .env), so this step sees the floor the run will use. Windows,
+    # where sweny cannot sandbox, keeps the CLI's CI default (auto). Under strict a
+    # host that cannot sandbox fails here, before the workflow runs, with the fix.
+    # GitHub-hosted runners are ephemeral VMs, so the AppArmor relaxation below is
+    # applied there by default; self-hosted runners only get it with SWENY_SANDBOX=strict.
+    - name: Install agent sandbox dependencies
+      if: runner.os == 'Linux'
+      shell: bash
+      env:
+        RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        SANDBOX_USERNS: ${{ github.action_path }}/scripts/sandbox-userns.sh
+        SWENY_SANDBOX_DEFAULT: ${{ runner.os != 'Windows' && 'strict' || '' }}
+      run: |
+        SUDO=""
+        if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo -n"; fi
+        if ! command -v bwrap >/dev/null 2>&1 || ! command -v socat >/dev/null 2>&1; then
+          if command -v apt-get >/dev/null 2>&1; then
+            if ! { $SUDO apt-get update -qq && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq bubblewrap socat; } >/dev/null 2>&1; then
+              echo "::notice title=SWEny agent sandbox::Could not install bubblewrap/socat with apt."
+            fi
+          else
+            echo "::notice title=SWEny agent sandbox::apt-get not found; install bubblewrap and socat to sandbox agent commands."
+          fi
+        fi
+        # Ubuntu 23.10+ restricts the unprivileged user namespaces bubblewrap needs, and
+        # Ubuntu 26.04's bwrap-userns-restrict AppArmor profile denies srt's seccomp helper
+        # (which Claude Code's sandbox also runs) the nested one. scripts/sandbox-userns.sh
+        # probes both and relaxes them only on GitHub-hosted runners (ephemeral VM) or
+        # under SWENY_SANDBOX=strict; never under off, never by default on self-hosted.
+        SANDBOX_MODE=$(bash "$SANDBOX_USERNS" mode)
+        if [ "$SANDBOX_MODE" != "off" ] && command -v bwrap >/dev/null 2>&1 && ! bash "$SANDBOX_USERNS" probe; then
+          if bash "$SANDBOX_USERNS" relax; then
+            if bash "$SANDBOX_USERNS" probe; then
+              echo "::notice title=SWEny agent sandbox::Relaxed kernel.apparmor_restrict_unprivileged_userns and unloaded the bwrap-userns-restrict AppArmor profile; agent commands will be sandboxed."
+            else
+              echo "::warning title=SWEny agent sandbox::bubblewrap still cannot create a sandbox after relaxing kernel.apparmor_restrict_unprivileged_userns and the bwrap-userns-restrict AppArmor profile."
+            fi
+          fi
+        fi
+        if [ "$SANDBOX_MODE" != "off" ] && { ! command -v socat >/dev/null 2>&1 || ! bash "$SANDBOX_USERNS" probe; }; then
+          FIX=$(bash "$SANDBOX_USERNS" hint)
+          if [ "$(bash "$SANDBOX_USERNS" explicit)" = "strict" ]; then
+            echo "::error title=SWEny agent sandbox::SWENY_SANDBOX is strict and this runner cannot sandbox agent commands. $FIX"
+            exit 1
+          elif [ "$SANDBOX_MODE" = "strict" ]; then
+            echo "::error title=SWEny agent sandbox::This runner cannot sandbox agent commands, and the Action runs every agent sandboxed (strict) by default since #599. $FIX"
+            exit 1
+          else
+            echo "::warning title=SWEny agent sandbox::This runner cannot sandbox agent commands; under SWENY_SANDBOX=auto they run unsandboxed. $FIX"
+          fi
+        fi
+        exit 0
+
+    # Non-Claude agents run under the srt process wrapper (harness/sandbox-wrapper.ts),
+    # and GitHub Actions defaults the harness policy to strict, so a runner without a
+    # working srt refuses the first Codex node. Install the pinned srt (same pin as the
+    # ci.yml sandbox-wrapper job; a test keeps them equal), ripgrep and, if the probe
+    # needs it, the AppArmor relaxation, then prove srt can wrap a command. Claude-only
+    # runs skip this step. The bwrap-userns-restrict unload in scripts/sandbox-userns.sh
+    # works around anthropics/sandbox-runtime#429; drop it when a fixed srt is pinned.
+    - name: Install and probe the agent sandbox wrapper (srt)
+      if: inputs.agent != 'claude'
+      shell: bash
+      env:
+        SRT_VERSION: "0.0.78"
+        AGENT: ${{ inputs.agent }}
+        RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        SANDBOX_USERNS: ${{ github.action_path }}/scripts/sandbox-userns.sh
+        SWENY_SANDBOX_DEFAULT: ${{ runner.os != 'Windows' && 'strict' || '' }}
+      run: |
+        if [ "$(bash "$SANDBOX_USERNS" mode)" = "off" ]; then
+          echo "::notice title=SWEny sandbox wrapper::SWENY_SANDBOX is off; skipping srt install"
+          exit 0
+        fi
+        SUDO=""
+        if [ "$(id -u)" != "0" ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo -n"; fi
+        if [ "$RUNNER_OS" = "Linux" ]; then
+          missing=""
+          for b in bwrap socat rg; do command -v "$b" >/dev/null 2>&1 || missing="$missing $b"; done
+          if [ -n "$missing" ] && command -v apt-get >/dev/null 2>&1; then
+            { $SUDO apt-get update -qq && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq bubblewrap socat ripgrep; } >/dev/null 2>&1 || true
+          fi
+        elif [ "$RUNNER_OS" = "macOS" ]; then
+          command -v rg >/dev/null 2>&1 || brew install ripgrep >/dev/null 2>&1 || true
+        fi
+        if ! npm install -g --ignore-scripts "@anthropic-ai/sandbox-runtime@${SRT_VERSION}" >/dev/null 2>&1; then
+          echo "::error title=SWEny sandbox wrapper::could not install @anthropic-ai/sandbox-runtime@${SRT_VERSION}. agent: ${AGENT} needs it to sandbox agent commands; opt out with SWENY_SANDBOX: off in the step env (in CI, .sweny.yml and .env cannot lower the sandbox) and harness-policy: warn to run unsandboxed."
+          exit 1
+        fi
+        SETTINGS="${RUNNER_TEMP:-/tmp}/srt-probe.json"
+        echo '{"network":{"allowedDomains":[],"deniedDomains":[]},"filesystem":{"denyRead":[],"allowRead":[],"allowWrite":[],"denyWrite":[]}}' > "$SETTINGS"
+        probe() { srt --settings "$SETTINGS" -- true >/dev/null 2>&1; }
+        if ! probe && [ "$RUNNER_OS" = "Linux" ]; then
+          # Same relaxation and gating as the dependencies step (scripts/sandbox-userns.sh).
+          if bash "$SANDBOX_USERNS" relax; then
+            if probe; then
+              echo "::notice title=SWEny agent sandbox::Relaxed kernel.apparmor_restrict_unprivileged_userns and unloaded the bwrap-userns-restrict AppArmor profile; agent commands will be sandboxed."
+            else
+              echo "::warning title=SWEny agent sandbox::srt still cannot wrap a command after relaxing kernel.apparmor_restrict_unprivileged_userns and the bwrap-userns-restrict AppArmor profile."
+            fi
+          fi
+        fi
+        if ! probe; then
+          echo "::error title=SWEny sandbox wrapper::srt ${SRT_VERSION} is installed but cannot wrap a command on this runner (needs bubblewrap, socat, ripgrep and unprivileged user namespaces). On a self-hosted Ubuntu 23.10+ runner, set SWENY_SANDBOX: strict in the step env to let sweny relax kernel.apparmor_restrict_unprivileged_userns and unload the bwrap-userns-restrict AppArmor profile, fix the runner yourself, or opt out with SWENY_SANDBOX: off in the step env (in CI, .sweny.yml and .env cannot lower the sandbox) and harness-policy: warn to run agent commands unsandboxed. See https://docs.sweny.ai/advanced/agent-sandbox/"
+          srt --settings "$SETTINGS" -- true 2>&1 | head -5 || true
+          exit 1
+        fi
+        echo "srt ${SRT_VERSION} wraps commands on this runner"
+
     - name: Run workflow
+      if: inputs.setup-only != 'true'
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
@@ -111,11 +331,25 @@ runs:
         ANTHROPIC_AUTH_TOKEN: ${{ inputs.anthropic-auth-token }}
         ANTHROPIC_BASE_URL: ${{ inputs.anthropic-base-url }}
         SWENY_AUTH: ${{ inputs.sweny-auth }}
+        OPENAI_API_KEY: ${{ inputs.openai-api-key }}
+        AGENT: ${{ inputs.agent }}
+        INPUT_HARNESS_POLICY: ${{ inputs.harness-policy }}
+        # Strict by default for every agent (#599). An env default, which SWENY_SANDBOX
+        # and .sweny.yml `sandbox:` override and a CLI older than it ignores (auto).
+        SWENY_SANDBOX_DEFAULT: ${{ runner.os != 'Windows' && 'strict' || '' }}
         WORKFLOW_PATH: ${{ inputs.workflow }}
         DRY_RUN: ${{ inputs.dry-run }}
         VERBOSE: ${{ inputs.verbose }}
+        SHOW_OUTPUT: ${{ inputs.show-output }}
+        INPUT_TIMEOUT: ${{ inputs.timeout }}
+        INPUT_MAX_STEPS: ${{ inputs.max-steps }}
+        INPUT_MAX_TOKENS: ${{ inputs.max-tokens }}
+        INPUT_MAX_COST: ${{ inputs.max-cost }}
         WORKFLOW_INPUT: ${{ inputs.input }}
         INPUT_CLOUD_TOKEN: ${{ inputs.cloud-token }}
+        PR_COMMENT: ${{ inputs.pr-comment }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        COMMENT_FILE: ${{ runner.temp }}/sweny-run-comment.md
       run: |
         # Forward the cloud token to the CLI. Prefer the explicit `cloud-token`
         # input; otherwise honor whatever the caller put on the step env as
@@ -134,8 +368,56 @@ runs:
         VERBOSE_NORM=$(normalize "$VERBOSE")
 
         FLAGS=()
+        # PR billboard: only on pull_request events (PR_NUMBER is empty otherwise).
+        PR_COMMENT_NORM=$(normalize "$PR_COMMENT")
+        rm -f "$COMMENT_FILE"
+        if [ "$PR_COMMENT_NORM" = "true" ] && [ -n "$PR_NUMBER" ]; then
+          # Feature-detect: an older installed CLI has no --comment-file and
+          # would fail the run. Capture help first (no pipe into grep -q, which
+          # can SIGPIPE the CLI and trip pipefail).
+          RUN_HELP=$(sweny workflow run --help 2>/dev/null || true)
+          if grep -q -- '--comment-file' <<< "$RUN_HELP"; then
+            FLAGS+=("--comment-file" "$COMMENT_FILE")
+          else
+            echo "::notice::installed sweny CLI does not support PR comments yet; skipping"
+          fi
+        fi
         [ "$DRY_NORM" = "true" ] && FLAGS+=("--dry-run")
         [ "$VERBOSE_NORM" = "true" ] && FLAGS+=("--verbose")
+        # Final answer in the job log: opt-in, forwarded only when set. An older
+        # CLI has no flag and prints the answer anyway, so skip it there.
+        if [ "$(normalize "$SHOW_OUTPUT")" = "true" ]; then
+          RUN_HELP_SHOW=$(sweny workflow run --help 2>/dev/null || true)
+          if grep -q -- '--show-output' <<< "$RUN_HELP_SHOW"; then
+            FLAGS+=("--show-output")
+          fi
+        fi
+        if [ -n "$INPUT_TIMEOUT" ]; then
+          FLAGS+=("--timeout" "$INPUT_TIMEOUT")
+        fi
+        if [ -n "$INPUT_MAX_STEPS" ]; then
+          FLAGS+=("--max-steps" "$INPUT_MAX_STEPS")
+        fi
+        # Spend caps (#449): forwarded only when set. An older CLI would reject
+        # the flag, and running without the cap the caller asked for is worse,
+        # so a CLI that lacks it fails the step.
+        if [ -n "$INPUT_MAX_TOKENS" ] || [ -n "$INPUT_MAX_COST" ]; then
+          RUN_HELP_SPEND=$(sweny workflow run --help 2>/dev/null || true)
+          if [ -n "$INPUT_MAX_TOKENS" ]; then
+            if ! grep -q -- '--max-tokens' <<< "$RUN_HELP_SPEND"; then
+              echo "::error::the installed sweny CLI does not support max-tokens; set cli-version to a release that does"
+              exit 1
+            fi
+            FLAGS+=("--max-tokens" "$INPUT_MAX_TOKENS")
+          fi
+          if [ -n "$INPUT_MAX_COST" ]; then
+            if ! grep -q -- '--max-cost' <<< "$RUN_HELP_SPEND"; then
+              echo "::error::the installed sweny CLI does not support max-cost; set cli-version to a release that does"
+              exit 1
+            fi
+            FLAGS+=("--max-cost" "$INPUT_MAX_COST")
+          fi
+        fi
         # Forward per-run inputs verbatim. Pass through env to avoid shell
         # quoting issues with nested JSON; the CLI parses and validates the
         # string against the workflow's declared `inputs` block (if any) and
@@ -143,5 +425,46 @@ runs:
         if [ -n "$WORKFLOW_INPUT" ]; then
           FLAGS+=("--input" "$WORKFLOW_INPUT")
         fi
+        # Harness policy travels by env, which an older CLI simply ignores.
+        if [ -n "$INPUT_HARNESS_POLICY" ]; then
+          export SWENY_HARNESS_POLICY="$INPUT_HARNESS_POLICY"
+        fi
+        # --agent only for a non-default agent, and only on a CLI that has it:
+        # an older CLI would reject the flag, and silently running Claude would be worse.
+        if [ -n "$AGENT" ] && [ "$AGENT" != "claude" ]; then
+          RUN_HELP_AGENT=$(sweny workflow run --help 2>/dev/null || true)
+          if ! grep -q -- '--agent' <<< "$RUN_HELP_AGENT"; then
+            echo "::error::the installed sweny CLI does not support agent: $AGENT; set cli-version to a release that does"
+            exit 1
+          fi
+          FLAGS+=("--agent" "$AGENT")
+        fi
 
         sweny workflow run "$WORKFLOW_PATH" "${FLAGS[@]}"
+
+    # A dry run writes nothing outside the job: no PR comment, no failure
+    # notice. Same truthy set as the run step's normalize() (case-insensitive).
+    - name: Post PR comment
+      if: ${{ !cancelled() && inputs.setup-only != 'true' && !contains(fromJSON('["true","1","yes"]'), inputs.dry-run) && inputs.pr-comment != 'false' && github.event.pull_request.number != '' }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        COMMENT_FILE: ${{ runner.temp }}/sweny-run-comment.md
+        GITHUB_REPOSITORY: ${{ github.repository }}
+      run: bash "${{ github.action_path }}/scripts/post-run-comment.sh"
+
+    - name: Notify on failure
+      if: ${{ failure() && inputs.setup-only != 'true' && !contains(fromJSON('["true","1","yes"]'), inputs.dry-run) && inputs.notify-on-failure != '' }}
+      shell: bash
+      # The requested workflow directory may be the reason the run failed.
+      working-directory: ${{ github.workspace }}
+      env:
+        GH_TOKEN: ${{ github.token }}
+        NOTIFY: ${{ inputs.notify-on-failure }}
+        WORKFLOW_PATH: ${{ inputs.workflow }}
+        MARKER_FILE: ${{ steps.run_start.outputs.marker }}
+        RUNS_DIR: ${{ inputs.working-directory }}/.sweny/runs
+        RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+      run: bash "${{ github.action_path }}/scripts/notify-failure.sh"

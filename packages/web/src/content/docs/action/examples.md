@@ -11,7 +11,7 @@ Triage and implement examples use [`swenyai/triage@v1`](https://github.com/sweny
 
 ## Custom workflow (generic runner)
 
-Run any workflow YAML built with `sweny workflow create`. This is the generic `swenyai/sweny@v5` action.
+Run any workflow YAML built with `sweny new`. This is the generic `swenyai/sweny@v5` action.
 
 ```yaml
 name: Weekly Competitive Scan
@@ -25,6 +25,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: swenyai/sweny@v5
         with:
@@ -57,6 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - uses: swenyai/triage@v1
@@ -93,6 +96,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - uses: swenyai/triage@v1
@@ -107,7 +111,6 @@ jobs:
           # Issue tracking
           issue-tracker-provider: linear
           linear-api-key: ${{ secrets.LINEAR_API_KEY }}
-          linear-team-id: ${{ vars.LINEAR_TEAM_ID }}
 
           # Notifications
           notification-provider: slack
@@ -119,7 +122,7 @@ jobs:
           investigation-depth: standard
 ```
 
-Secrets needed: `CLAUDE_CODE_OAUTH_TOKEN`, `DD_API_KEY`, `DD_APP_KEY`, `LINEAR_API_KEY`, `SLACK_WEBHOOK_URL`. Variable: `LINEAR_TEAM_ID`.
+Secrets needed: `CLAUDE_CODE_OAUTH_TOKEN`, `DD_API_KEY`, `DD_APP_KEY`, `LINEAR_API_KEY`, `SLACK_WEBHOOK_URL`.
 
 ## Implement from a Linear issue
 
@@ -149,6 +152,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - uses: swenyai/triage@v1
@@ -184,6 +188,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - uses: swenyai/triage@v1
@@ -236,6 +241,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - uses: swenyai/triage@v1
@@ -292,6 +298,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - uses: swenyai/triage@v1
@@ -339,6 +346,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - uses: swenyai/triage@v1
@@ -380,6 +388,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - uses: swenyai/triage@v1
@@ -415,6 +424,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - uses: swenyai/triage@v1
@@ -460,6 +470,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - uses: swenyai/triage@v1
@@ -499,6 +510,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - uses: swenyai/triage@v1
@@ -516,6 +528,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - uses: swenyai/triage@v1
@@ -550,6 +563,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: swenyai/e2e@v1
         with:

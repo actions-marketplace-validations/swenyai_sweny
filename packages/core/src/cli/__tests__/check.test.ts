@@ -201,3 +201,277 @@ describe("checkDatadog", () => {
     expect(res.detail).toMatch(/timed out/i);
   });
 });
+
+// ── #382: check agrees with run about auth and scope ─────────────────────
+
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import {
+  detectClaudeCodeLogin,
+  discoverWorkflowSkillIds,
+  validateCheckInputs,
+  checkProviderConnectivity,
+  checkAgent,
+  runCheck,
+} from "../check.js";
+import { parseCliInputs } from "../config.js";
+
+function tmpDir(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "sweny-check-"));
+}
+
+function baseConfig() {
+  const keys = [
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "ANTHROPIC_AUTH_TOKEN",
+    "GITHUB_TOKEN",
+    "GITHUB_REPOSITORY",
+  ];
+  const saved: Record<string, string | undefined> = {};
+  for (const k of keys) {
+    saved[k] = process.env[k];
+    delete process.env[k];
+  }
+  try {
+    return parseCliInputs({}, {});
+  } finally {
+    for (const k of keys) if (saved[k] !== undefined) process.env[k] = saved[k];
+  }
+}
+
+describe("detectClaudeCodeLogin", () => {
+  it("true when ~/.claude/.credentials.json exists", () => {
+    const home = tmpDir();
+    fs.mkdirSync(path.join(home, ".claude"));
+    fs.writeFileSync(path.join(home, ".claude", ".credentials.json"), "{}");
+    expect(detectClaudeCodeLogin({ env: {}, home, platform: "linux" })).toBe(true);
+  });
+
+  it("honors CLAUDE_CONFIG_DIR", () => {
+    const dir = tmpDir();
+    fs.writeFileSync(path.join(dir, ".credentials.json"), "{}");
+    expect(detectClaudeCodeLogin({ env: { CLAUDE_CONFIG_DIR: dir }, home: tmpDir(), platform: "linux" })).toBe(true);
+  });
+
+  it("false with no file on linux", () => {
+    expect(detectClaudeCodeLogin({ env: {}, home: tmpDir(), platform: "linux" })).toBe(false);
+  });
+
+  it("uses the macOS keychain probe when no file exists", () => {
+    const base = { env: {}, platform: "darwin" as const };
+    expect(detectClaudeCodeLogin({ ...base, home: tmpDir(), keychainHasLogin: () => true })).toBe(true);
+    expect(detectClaudeCodeLogin({ ...base, home: tmpDir(), keychainHasLogin: () => false })).toBe(false);
+    expect(
+      detectClaudeCodeLogin({
+        ...base,
+        home: tmpDir(),
+        keychainHasLogin: () => {
+          throw new Error("boom");
+        },
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("discoverWorkflowSkillIds", () => {
+  it("reports found=false when there are no workflow files", () => {
+    expect(discoverWorkflowSkillIds(tmpDir())).toEqual({ found: false, skillIds: new Set() });
+  });
+
+  it("collects skills across workflow files; a no-skill workflow is found with an empty set", () => {
+    const cwd = tmpDir();
+    const dir = path.join(cwd, ".sweny", "workflows");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "a.yml"),
+      "id: a\nnodes:\n  x:\n    skills: [github]\n  y:\n    skills: [linear]\n",
+    );
+    fs.writeFileSync(path.join(dir, "b.yml"), "id: b\nnodes:\n  z:\n    name: Z\n");
+    const r = discoverWorkflowSkillIds(cwd);
+    expect(r.found).toBe(true);
+    expect([...r.skillIds].sort()).toEqual(["github", "linear"]);
+
+    const only = tmpDir();
+    fs.mkdirSync(path.join(only, ".sweny", "workflows"), { recursive: true });
+    fs.writeFileSync(path.join(only, ".sweny", "workflows", "s.yml"), "id: s\nnodes:\n  a:\n    name: A\n");
+    expect(discoverWorkflowSkillIds(only)).toEqual({ found: true, skillIds: new Set() });
+  });
+});
+
+describe("validateCheckInputs", () => {
+  it("Claude Code login satisfies agent auth (no ANTHROPIC_API_KEY demanded)", () => {
+    const errors = validateCheckInputs(baseConfig(), { scope: new Set(), claudeCodeLogin: true, env: {} });
+    expect(errors).toEqual([]);
+  });
+
+  it("without login, reports only the auth error for a no-skill workflow (no token, no repository)", () => {
+    const errors = validateCheckInputs(baseConfig(), { scope: new Set(), claudeCodeLogin: false, env: {} });
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatch(/ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN/);
+  });
+
+  it("requires exactly the credentials the workflow skills need", () => {
+    const errors = validateCheckInputs(baseConfig(), { scope: new Set(["github"]), claudeCodeLogin: true, env: {} });
+    expect(errors).toEqual(['Missing: GITHUB_TOKEN (needed by skill "github")']);
+    const ok = validateCheckInputs(baseConfig(), {
+      scope: new Set(["github"]),
+      claudeCodeLogin: true,
+      env: { GITHUB_TOKEN: "t" },
+    });
+    expect(ok).toEqual([]);
+  });
+
+  it("legacy (no workflows) still demands the repository, login aside", () => {
+    const errors = validateCheckInputs({ ...baseConfig(), repository: "" }, { claudeCodeLogin: true, env: {} });
+    expect(errors.some((e) => /repository/i.test(e))).toBe(true);
+    expect(errors.some((e) => /ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN/.test(e))).toBe(false);
+  });
+});
+
+describe("checkProviderConnectivity scope", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("a no-skill workflow with a Claude Code login checks only the agent, with no network", async () => {
+    const fetchMock = vi.fn(async () => {
+      throw new Error("network must not be used");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const configDir = tmpDir();
+    fs.writeFileSync(path.join(configDir, ".credentials.json"), "{}");
+    const results = await checkProviderConnectivity(baseConfig(), {
+      scope: new Set(),
+      env: { CLAUDE_CONFIG_DIR: configDir },
+    });
+    expect(results.map((r) => r.name)).toEqual(["Agent CLI (claude)", "Anthropic (claude agent)"]);
+    expect(results[1]).toMatchObject({ status: "ok" });
+    expect(results[1].detail).toMatch(/Claude Code login/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+// ── #532: every agent's lines come from its harness ──────────────────────
+
+describe("checkAgent", () => {
+  it("renders whatever the harness's diagnose() returns, in order, with no agent branch", async () => {
+    const lines = [
+      { name: "Agent CLI (codex)", status: "ok" as const, detail: "0.159.2 (/bin/codex)" },
+      { name: "Agent auth (codex)", status: "fail" as const, detail: "Missing: OPENAI_API_KEY" },
+    ];
+    const diagnose = vi.fn(async () => lines);
+    const results = await checkAgent({ ...baseConfig(), codingAgentProvider: "codex" }, { harness: { diagnose } });
+    expect(results).toEqual(lines);
+    expect(diagnose).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 5000 }));
+  });
+
+  it("hands diagnose() the env with the agent settings .sweny.yml can carry", async () => {
+    const diagnose = vi.fn(async (_opts?: { env?: Record<string, string | undefined> }) => []);
+    const config = { ...baseConfig(), anthropicBaseUrl: "https://gw.example.com", swenyAuth: "oauth" as const };
+    await checkAgent(config, { harness: { diagnose }, env: { PATH: "/fake", HOME: "/h" } });
+    const env = diagnose.mock.calls[0][0]!.env!;
+    expect(env).toMatchObject({
+      PATH: "/fake",
+      HOME: "/h",
+      ANTHROPIC_BASE_URL: "https://gw.example.com",
+      SWENY_AUTH: "oauth",
+    });
+  });
+
+  it("an unsupported agent fails with the supported list", async () => {
+    const results = await checkAgent({ ...baseConfig(), codingAgentProvider: "gpt-pilot" });
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ name: "Coding agent (gpt-pilot)", status: "fail" });
+    expect(results[0].detail).toMatch(/Unsupported coding agent "gpt-pilot"/);
+  });
+
+  it("a harness with no diagnose() is a skip, not a failure", async () => {
+    const results = await checkAgent({ ...baseConfig(), codingAgentProvider: "pi" }, { harness: {} });
+    expect(results).toEqual([
+      { name: "Coding agent (pi)", status: "skip", detail: "This agent has no preflight checks" },
+    ]);
+  });
+
+  it("drives the real Codex harness: a missing CLI is a failed line, not a thrown error", async () => {
+    const results = await checkAgent(
+      { ...baseConfig(), codingAgentProvider: "codex" },
+      { env: { PATH: tmpDir(), HOME: tmpDir() } },
+    );
+    expect(results[0]).toMatchObject({ name: "Agent CLI (codex)", status: "fail" });
+  });
+});
+
+describe("runCheck (#532)", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const harness = (lines: { name: string; status: "ok" | "fail" | "skip"; detail: string }[], pre: unknown) => ({
+    diagnose: vi.fn(async () => lines),
+    preflight: vi.fn(async () => pre as { ok: true; version: string } | { ok: false; reason: string }),
+  });
+
+  it("the gate fails but no line says why: its reason is added as a failed line, and check fails", async () => {
+    const h = harness([{ name: "Anthropic (claude agent)", status: "skip", detail: "No credential configured" }], {
+      ok: false,
+      reason: "Missing: ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN, for --agent claude",
+    });
+    const report = await runCheck(baseConfig(), { scope: new Set(), harness: h, env: {} });
+    expect(report.results).toEqual([
+      { name: "Anthropic (claude agent)", status: "skip", detail: "No credential configured" },
+      {
+        name: "Agent (claude)",
+        status: "fail",
+        detail: "Missing: ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN, for --agent claude",
+      },
+    ]);
+    expect(report.failed).toBe(true);
+    // validateInputs' generic agent-auth line is replaced by the harness's own lines.
+    expect(report.errors).toEqual([]);
+  });
+
+  it("an agent line already failed: its diagnosis stands alone, the gate is not asked", async () => {
+    const h = harness([{ name: "Agent CLI (codex)", status: "fail", detail: "codex CLI not found" }], {
+      ok: true,
+      version: "x",
+    });
+    const report = await runCheck(
+      { ...baseConfig(), codingAgentProvider: "codex" },
+      { scope: new Set(), harness: h, env: {} },
+    );
+    expect(report.results).toEqual([{ name: "Agent CLI (codex)", status: "fail", detail: "codex CLI not found" }]);
+    expect(h.preflight).not.toHaveBeenCalled();
+    expect(report.failed).toBe(true);
+  });
+
+  it("all good: the agent lines only, no duplicate 'ready' line, check passes", async () => {
+    const h = harness([{ name: "Agent CLI (pi)", status: "ok", detail: "1.0.0" }], { ok: true, version: "1.0.0" });
+    const report = await runCheck(
+      { ...baseConfig(), codingAgentProvider: "pi" },
+      { scope: new Set(), harness: h, env: {} },
+    );
+    expect(report.results).toEqual([{ name: "Agent CLI (pi)", status: "ok", detail: "1.0.0" }]);
+    expect(report.failed).toBe(false);
+  });
+
+  it("config errors still render the agent's lines and skip the provider probes", async () => {
+    const fetchMock = vi.fn(async () => {
+      throw new Error("network must not be used");
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const h = harness([{ name: "Agent CLI (pi)", status: "ok", detail: "1.0.0" }], { ok: true, version: "1.0.0" });
+    const report = await runCheck(
+      { ...baseConfig(), codingAgentProvider: "pi" },
+      { scope: new Set(["github"]), harness: h, env: {} },
+    );
+    expect(report.results).toEqual([{ name: "Agent CLI (pi)", status: "ok", detail: "1.0.0" }]);
+    expect(report.errors.some((e) => e.includes("GITHUB_TOKEN"))).toBe(true);
+    expect(report.failed).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("an unsupported agent is one failed line, not also a config error", async () => {
+    const report = await runCheck({ ...baseConfig(), codingAgentProvider: "gpt-pilot" }, { scope: new Set(), env: {} });
+    expect(report.results).toHaveLength(1);
+    expect(report.results[0]).toMatchObject({ name: "Coding agent (gpt-pilot)", status: "fail" });
+    expect(report.errors).toEqual([]);
+  });
+});

@@ -37,6 +37,7 @@ export const linear: Skill = {
   tools: [
     {
       name: "linear_create_issue",
+      access: "write",
       description: "Create a new Linear issue",
       input_schema: {
         type: "object",
@@ -65,6 +66,7 @@ export const linear: Skill = {
     },
     {
       name: "linear_search_issues",
+      access: "read",
       description: "Search Linear issues by text query",
       input_schema: {
         type: "object",
@@ -74,11 +76,13 @@ export const linear: Skill = {
         },
         required: ["query"],
       },
-      handler: async (input: { query: string; limit?: number }, ctx) =>
+      // `withDescription` is not in the schema: only the run journal's resume
+      // probe sets it, to match a write's marker. Agent results stay as they were.
+      handler: async (input: { query: string; limit?: number; withDescription?: boolean }, ctx) =>
         linearGql(
           `query($query: String!, $first: Int) {
             searchIssues(term: $query, first: $first) {
-              nodes { id identifier title state { name } priority url }
+              nodes { id identifier title ${input.withDescription === true ? "description " : ""}state { name } priority url }
             }
           }`,
           { query: input.query, first: input.limit ?? 10 },
@@ -87,6 +91,7 @@ export const linear: Skill = {
     },
     {
       name: "linear_add_comment",
+      access: "write",
       description: "Add a comment to a Linear issue",
       input_schema: {
         type: "object",
@@ -105,6 +110,7 @@ export const linear: Skill = {
     },
     {
       name: "linear_get_issue",
+      access: "read",
       description: "Get a Linear issue by ID or identifier (e.g. 'OFF-1020')",
       input_schema: {
         type: "object",
@@ -122,7 +128,7 @@ export const linear: Skill = {
               priority priorityLabel
               assignee { name email }
               labels { nodes { name } }
-              team { key name }
+              team { id key name }
               createdAt updatedAt
             }
           }`,
@@ -132,6 +138,7 @@ export const linear: Skill = {
     },
     {
       name: "linear_list_comments",
+      access: "read",
       description: "List comments on a Linear issue (returns id, body, author, and timestamp for each)",
       input_schema: {
         type: "object",
@@ -163,6 +170,7 @@ export const linear: Skill = {
     },
     {
       name: "linear_list_teams",
+      access: "read",
       description: "List Linear teams (needed for teamId when creating issues)",
       input_schema: {
         type: "object",
@@ -181,6 +189,7 @@ export const linear: Skill = {
     },
     {
       name: "linear_list_labels",
+      access: "read",
       description: "List issue labels for a Linear team — returns id, name, and color for each label",
       input_schema: {
         type: "object",
@@ -204,6 +213,7 @@ export const linear: Skill = {
     },
     {
       name: "linear_update_issue",
+      access: "write",
       description: "Update an existing Linear issue",
       input_schema: {
         type: "object",
@@ -225,6 +235,63 @@ export const linear: Skill = {
         );
         if (!data?.issueUpdate?.success) {
           throw new Error(`[Linear] linear_update_issue failed for ${issueId}. Raw response: ${JSON.stringify(data)}`);
+        }
+        return data;
+      },
+    },
+    {
+      name: "linear_set_issue_state",
+      access: "write",
+      description:
+        "Reopen a closed Linear issue (moves it to the team's first unstarted or backlog state) or close an open one (first completed state). Does nothing when the issue is already in the requested state.",
+      input_schema: {
+        type: "object",
+        properties: {
+          issueId: { type: "string", description: "Linear issue ID (UUID) or identifier (e.g. 'OFF-1020')" },
+          state: { type: "string", enum: ["reopen", "close"], description: "reopen or close" },
+        },
+        required: ["issueId", "state"],
+      },
+      handler: async (input: { issueId: string; state: string }, ctx) => {
+        if (input.state !== "reopen" && input.state !== "close") {
+          throw new Error(`[Linear] linear_set_issue_state: state must be "reopen" or "close"`);
+        }
+        const found = await linearGql(
+          `query($id: String!) {
+            issue(id: $id) {
+              id identifier url
+              state { type }
+              team { states { nodes { id type position } } }
+            }
+          }`,
+          { id: input.issueId },
+          ctx,
+        );
+        const issue = found?.issue;
+        if (!issue?.id) throw new Error(`[Linear] linear_set_issue_state: issue ${input.issueId} not found`);
+        const isClosed = issue.state?.type === "completed" || issue.state?.type === "canceled";
+        const wantClosed = input.state === "close";
+        if (isClosed === wantClosed) {
+          return { issueUpdate: { success: true, changed: false, issue } };
+        }
+        const states: { id: string; type: string; position: number }[] = issue.team?.states?.nodes ?? [];
+        const first = (type: string) =>
+          states.filter((s) => s.type === type).sort((a, b) => a.position - b.position)[0];
+        const target = wantClosed ? first("completed") : (first("unstarted") ?? first("backlog"));
+        if (!target) {
+          throw new Error(
+            `[Linear] linear_set_issue_state: no ${wantClosed ? "completed" : "unstarted"} state for ${input.issueId}`,
+          );
+        }
+        const data = await linearGql(
+          `mutation($id: String!, $input: IssueUpdateInput!) { issueUpdate(id: $id, input: $input) { success issue { id identifier url title state { name } } } }`,
+          { id: issue.id, input: { stateId: target.id } },
+          ctx,
+        );
+        if (!data?.issueUpdate?.success) {
+          throw new Error(
+            `[Linear] linear_set_issue_state failed for ${input.issueId}. Raw response: ${JSON.stringify(data)}`,
+          );
         }
         return data;
       },

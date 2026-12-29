@@ -7,23 +7,29 @@ A Node represents a single step in a [Workflow](/workflow). Each node contains a
 
 ## Fields
 
-| Field              | Type                             | Required | Default                        | Description                                                                                                    |
-| ------------------ | -------------------------------- | -------- | ------------------------------ | -------------------------------------------------------------------------------------------------------------- |
-| `name`             | string                           | REQUIRED | —                              | Display name for this node. MUST be non-empty.                                                                 |
-| `instruction`      | [Source](/sources)               | REQUIRED | —                              | Natural language instruction for the AI model. MUST be non-empty.                                              |
-| `skills`           | string[]                         | OPTIONAL | `[]`                           | Skill IDs this node has access to.                                                                             |
-| `output`           | JSON Schema object               | OPTIONAL | —                              | Structured output schema for this node's result.                                                               |
-| `max_turns`        | integer &ge; 1                   | OPTIONAL | implementation&#8209;defined   | Maximum AI model turns for this node's execution.                                                              |
-| `model`            | string                           | OPTIONAL | inherited / impl&#8209;defined | Execution model for this node's AI invocation. Free-text passthrough. See [Model Selection](#model-selection). |
-| `disallowed_tools` | string[]                         | OPTIONAL | `[]`                           | Built-in agent tools removed from the model context at this node. See [Disallowed Tools](#disallowed-tools).   |
-| `tools`            | [ToolFilter](#tool-filter)       | OPTIONAL | all skill tools                | Allowlist/denylist over skill-provided tools at this node. See [Tool Filter](#tool-filter).                    |
-| `fail_soft`        | boolean                          | OPTIONAL | `false`                        | Downgrade an agent-level failure to success and proceed with partial output. See [Fail Soft](#fail-soft).      |
-| `rules`            | [NodeSources](#nodesources-type) | OPTIONAL | inherited                      | Rules for this node. Additive by default; see [cascade](#cascade-semantics).                                   |
-| `context`          | [NodeSources](#nodesources-type) | OPTIONAL | inherited                      | Context for this node. Additive by default; see [cascade](#cascade-semantics).                                 |
-| `eval`             | [Eval](#eval)                    | OPTIONAL | —                              | Named evaluators (value, function, judge) run after the AI finishes the node.                                  |
-| `eval_policy`      | string                           | OPTIONAL | `all_pass`                     | How to aggregate evaluator results. v1 supports `all_pass`.                                                    |
-| `requires`         | [Requires](#requires)            | OPTIONAL | —                              | Machine-checked pre-conditions evaluated before the AI starts the node.                                        |
-| `retry`            | [Retry](#retry)                  | OPTIONAL | —                              | Node-local retry on eval failure with optional autonomous reflection.                                          |
+| Field              | Type                             | Required | Default                         | Description                                                                                                         |
+| ------------------ | -------------------------------- | -------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `name`             | string                           | REQUIRED | —                               | Display name for this node. MUST be non-empty.                                                                      |
+| `instruction`      | [Source](/sources)               | REQUIRED | —                               | Natural language instruction for the AI model. MUST be non-empty.                                                   |
+| `skills`           | string[]                         | OPTIONAL | `[]`                            | Skill IDs this node has access to.                                                                                  |
+| `output`           | JSON Schema object               | OPTIONAL | —                               | Structured output schema for this node's result.                                                                    |
+| `max_turns`        | integer &ge; 1                   | OPTIONAL | implementation&#8209;defined    | Maximum AI model turns for this node's execution.                                                                   |
+| `budget`           | [Budget](#spend-budgets)         | OPTIONAL | none                            | Token and cost ceiling for one visit to this node. See [Spend Budgets](#spend-budgets).                             |
+| `model`            | string                           | OPTIONAL | inherited / impl&#8209;defined  | Execution model for this node's AI invocation. Free-text passthrough. See [Model Selection](#model-selection).      |
+| `disallowed_tools` | string[]                         | OPTIONAL | `[]`                            | Built-in agent tools removed from the model context at this node. See [Disallowed Tools](#disallowed-tools).        |
+| `tools`            | [ToolFilter](#tool-filter)       | OPTIONAL | all skill tools                 | Allowlist/denylist over skill-provided tools at this node. See [Tool Filter](#tool-filter).                         |
+| `fail_soft`        | boolean                          | OPTIONAL | `false`                         | Downgrade an agent-level failure to success and proceed with partial output. See [Fail Soft](#fail-soft).           |
+| `rules`            | [NodeSources](#nodesources-type) | OPTIONAL | inherited                       | Rules for this node. Additive by default; see [cascade](#cascade-semantics).                                        |
+| `context`          | [NodeSources](#nodesources-type) | OPTIONAL | inherited                       | Context for this node. Additive by default; see [cascade](#cascade-semantics).                                      |
+| `eval`             | [Eval](#eval)                    | OPTIONAL | —                               | Named evaluators (value, function, judge) run after the AI finishes the node.                                       |
+| `eval_policy`      | string                           | OPTIONAL | `all_pass`                      | How to aggregate evaluator results. v1 supports `all_pass`.                                                         |
+| `requires`         | [Requires](#requires)            | OPTIONAL | —                               | Machine-checked pre-conditions evaluated before the AI starts the node.                                             |
+| `retry`            | [Retry](#retry)                  | OPTIONAL | —                               | Node-local retry on eval failure with optional autonomous reflection.                                               |
+| `on_fail`          | `halt` \| `continue`             | OPTIONAL | `halt`                          | What happens when this node ends `failed`. See [Failure Handling](#failure-handling-on_fail).                       |
+| `route_by`         | `agent` \| `decider`             | OPTIONAL | `agent`                         | Who picks this node's natural-language route. See [Decision models](/edges#decision-models).                        |
+| `permissions`      | [Permissions](#permissions)      | OPTIONAL | see [Permissions](#permissions) | What this node's agent may do: `read` or `write`, plus denied tool classes and strict mode.                         |
+| `outputs`          | [SafeOutput](#safe-outputs)[]    | OPTIONAL | none                            | Typed write intents the node may emit. The executor applies them after the node. See [Safe Outputs](#safe-outputs). |
+| `agent_env`        | string[]                         | OPTIONAL | none                            | Secrets the agent process receives at this node. See [Agent Env](#agent-env).                                       |
 
 ## Max Turns Semantics
 
@@ -36,6 +42,31 @@ A conforming executor:
 - When the limit is reached, the executor **SHOULD** capture whatever partial result is available and produce a `NodeResult` with `status: "failed"` and a descriptive error in `data`. The executor **MUST NOT** silently discard the node's work.
 
 Different nodes have vastly different compute needs. A context-gathering node that queries multiple APIs may need many turns, while a summarization node with no tools may need one. Per-node limits give workflow authors fine-grained control over the compute budget.
+
+## Spend Budgets
+
+`budget` caps what a node's agent may spend. It has two optional keys, at least one of which MUST be present:
+
+| Key        | Type           | Meaning                                                                              |
+| ---------- | -------------- | ------------------------------------------------------------------------------------ |
+| `tokens`   | integer &ge; 1 | Input plus output tokens, as the harness reports them. Cache tokens are not counted. |
+| `cost_usd` | number &gt; 0  | The cost in USD the harness reports. Never estimated.                                |
+
+```yaml
+budget:
+  tokens: 200000
+  cost_usd: 1.50
+```
+
+On a node, `budget` caps one visit to that node, retry attempts included. On the [workflow](/workflow#fields), it caps the whole run and is the ceiling for every node: a node MUST NOT declare a larger value for a unit the workflow also caps (validation error `BUDGET_CEILING`). A caller may tighten the run ceiling further (`sweny workflow run --max-tokens`, `--max-cost`); the lowest value wins.
+
+A conforming executor:
+
+- **MUST**, when spend crosses a node or run budget, stop the agent, mark the node `failed` with a budget reason, and end the run without starting any further node. `fail_soft` and `on_fail: continue` do not apply to a budget stop. The failed result records which budget was crossed (`budget: { scope, unit, limit, spent }`) so the run receipt can show the overrun.
+- **MUST NOT** start a node, or a retry attempt, once a ceiling is already reached.
+- **MUST** enforce a budget while the node runs when the harness reports that unit live, and otherwise between nodes. Between-node enforcement lets one node overrun before it is stopped; the executor reports `budget_live` in the node's `degraded` list.
+- **MUST** report `budget_tokens` or `budget_cost_usd` in `degraded` when the harness cannot report that unit at all (for example cost on Codex), and no budget on that unit is enforced. Under a strict harness policy the node is refused instead.
+- **SHOULD** count the model calls it makes itself (judge evaluators, agent route evaluations, retry reflections, the safe-output screen) against the same budgets when the harness reports usage for them, and report the spend by kind. An executor that counts them **MUST** apply the node and run stops to the total, and **MUST NOT** start one once a ceiling is reached.
 
 ## Model Selection
 
@@ -67,6 +98,7 @@ A conforming executor:
 - **SHOULD** remove the named tools from the model's context entirely, rather than rejecting calls after the fact, so the model does not waste turns attempting blocked tools.
 - **MUST NOT** apply `disallowed_tools` to skill-provided tools registered via `skills`. Skills are gated by their own declaration (only listed `skills` are available); `disallowed_tools` is exclusively for built-in agent tools.
 - When the field is absent or empty, the executor applies its default tool set with no removals.
+- Under a dry run the executor additionally removes every write-capable built-in and every write skill tool, on top of this list. See [Dry-Run Semantics](/execution#dry-run-semantics).
 
 ```yaml
 implement:
@@ -80,6 +112,25 @@ implement:
 ```
 
 The exact set of names the runtime recognizes is **implementation-defined** and tracks the agent SDK in use. Workflow authors SHOULD verify a name is honored before relying on it; a typo silently no-ops because there is no built-in tool of that name to remove.
+
+## Agent Env
+
+Skill-provided tools run in the executor's own process, so the agent process never needs a skill's credentials. An executor:
+
+- **MUST NOT** pass any skill configuration variable (a skill's `config.*.env`) or known source-hosting write token (`GITHUB_TOKEN`, `GH_TOKEN`, GitLab and Bitbucket tokens) to the agent process of a node, unless that node names it in `agent_env`.
+- **MUST** pass a name listed in `agent_env` to that node's agent process only, never to another node's.
+- **MUST** reject a workflow where a node whose permissions resolve to `read` declares `agent_env` (`AGENT_ENV_READ_ONLY`).
+- **MUST NOT** pass `agent_env` names in a staged or dry run.
+
+A name in `agent_env` is usable outside every other node opinion: the agent can make any API call or push with it. Entries MUST match `^[A-Za-z_][A-Za-z0-9_]*$`.
+
+```yaml
+publish:
+  name: Publish
+  instruction: Run the release script.
+  permissions: write
+  agent_env: [GITHUB_TOKEN]
+```
 
 ## Tool Filter
 
@@ -96,6 +147,7 @@ A conforming executor:
 
 - **MUST NOT** register a filtered-out tool for the node's run. The model never sees the tool; this is structural enforcement, not call-time rejection.
 - **MUST** expose all skill tools unchanged when the field is absent (back-compat).
+- **MUST** apply the dry-run read-only gate after this filter, so `allow` can never re-admit a write tool during a dry run. See [Dry-Run Semantics](/execution#dry-run-semantics).
 - **SHOULD** warn when a filter entry matches no tool resolved for the node (typo detection; also fires when a skill is unconfigured).
 
 Typical use: a read-only context-gathering node that declares the `github` and `linear` skills for their search tools but must never create issues or pull requests:
@@ -114,6 +166,77 @@ gather:
       - github_create_pr
 ```
 
+## Permissions
+
+`permissions` says what the node's agent may do. It is `read`, `write`, or an object:
+
+| Field    | Type                                                    | Required | Description                                                                                                      |
+| -------- | ------------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------- |
+| `access` | `read` \| `write`                                       | OPTIONAL | `read` runs the node read-only.                                                                                  |
+| `deny`   | (`shell` \| `write` \| `edit` \| `net` \| `subagent`)[] | OPTIONAL | Built-in tool classes the agent MUST NOT have. Compiled by the executor to each agent runtime's native names.    |
+| `allow`  | (`shell` \| `write` \| `edit` \| `net` \| `subagent`)[] | OPTIONAL | Built-in tool classes a `write` node opts into beyond its default list. `deny` wins.                             |
+| `strict` | boolean                                                 | OPTIONAL | Load only the MCP servers the executor injects, and refuse the node on a runtime that cannot enforce the policy. |
+
+The object form MUST declare at least one field.
+
+**Default access.** The node's own `access`; else `read` when the node declares [`outputs`](#safe-outputs); else the workflow's `permissions`; else `read` in a version 2 file and `write` in a version 1 file. When an implementation migrates a version 1 file, it MUST keep `write` on each node that relied on that default (by declaring it), and SHOULD warn once per such node.
+
+**Ceiling.** The workflow's [`permissions`](/workflow#fields) is the default and the ceiling for every node. A node MUST NOT declare `write` under a workflow `read` (validation error `PERMISSION_CEILING`). `deny` and `allow` classes are the union of both levels; `strict` applies if either level sets it. A node whose access is `read`, or a workflow that declares `read`, MUST NOT declare `allow` (validation error `PERMISSION_ALLOW_READ`).
+
+A conforming executor, for a node whose access is `read`:
+
+- **MUST** pass only skill tools classified `access: read` (the same gate as a [dry run](/execution#dry-run-semantics)).
+- **MUST NOT** load external skill MCP servers, since their tools cannot be classified.
+- **MUST** remove shell, file-write, edit, fetch and subagent built-ins.
+
+For a node whose access is `write`, it **MUST** give the agent only these built-ins: read and search tools, plus the `shell`, `write`, `edit` and `net` classes, plus each class the node `allow`s, minus every `deny` class. `subagent` is left out unless allowed. A runtime that cannot limit the agent to such a list reports it; one that can turn off only the built-ins it knows reports it too, and may run the node under `strict`.
+
+For every node it **MUST** enforce `deny`, and under `strict` it **MUST** refuse the node before any model call when the runtime cannot enforce part of the policy. Without `strict`, it MAY run the node and report what it could not enforce. `strict` includes exclusive MCP: a runtime that cannot keep the user's own MCP servers out of the run cannot enforce it, so a `strict` node is refused there.
+
+## Safe Outputs
+
+`outputs` lists the writes a node may request. The agent does not hold the write. It records a typed intent with the `emit_output` tool, and the executor applies the intents after the node finishes, within the declared limits. A node that declares `outputs` defaults to `permissions: read`.
+
+| Field          | Type                                                                                   | Required | Default                           | Description                                                                                                                                                                                |
+| -------------- | -------------------------------------------------------------------------------------- | -------- | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `type`         | `comment` \| `issue` \| `pr` \| `label` \| `issue_state` \| `slack_message` \| `email` | REQUIRED | none                              | Kind of write. `issue_state` reopens or closes an existing issue. `slack_message` and `email` (spec_version 3) send to a pinned destination.                                               |
+| `via`          | string                                                                                 | OPTIONAL | first node skill that supports it | Skill that applies the write (`github`: `comment`, `issue`, `pr`, `label`, `issue_state`; `linear`: `comment`, `issue`, `issue_state`; `slack`: `slack_message`; `notification`: `email`). |
+| `max`          | integer 1..100                                                                         | OPTIONAL | `1`                               | Writes of this type from this node per run. Loops and retries cannot raise it.                                                                                                             |
+| `target`       | string \| `{ input: string }`                                                          | OPTIONAL | `GITHUB_REPOSITORY` for `github`  | Pinned target (GitHub `owner/repo`, Linear team id), or a run input that holds one. An intent for another target is refused.                                                               |
+| `title_prefix` | string (max 64)                                                                        | OPTIONAL | none                              | Prepended to issue and PR titles that do not already start with it.                                                                                                                        |
+| `labels`       | string[]                                                                               | OPTIONAL | none                              | `issue` / `pr`: labels always added. `label`: the only labels the agent may add.                                                                                                           |
+| `expires`      | duration (`30s`, `30m`, `2h`, `7d`)                                                    | OPTIONAL | none                              | An intent older than this when the write stage runs is dropped.                                                                                                                            |
+| `number`       | string \| integer \| `{ input: name }`                                                 | OPTIONAL | none                              | `comment` / `label` / `issue_state` only: the one issue or PR the write may land on (GitHub number, Linear identifier), or the run input that holds it.                                    |
+| `state`        | `reopen` \| `close`                                                                    | OPTIONAL | either                            | `issue_state` only: the one change this output may make. Without it the agent picks per request. A `close` (or either-way) output MUST pin `number`.                                       |
+
+A node MUST NOT declare the same `type` twice (`DUPLICATE_OUTPUT`), `via` MUST name a skill that can apply the type, `number` MUST only appear on `comment`, `label` and `issue_state` outputs, and `state` MUST only appear on `issue_state` outputs (`UNSUPPORTED_OUTPUT`). An `issue_state` output that can close (`state: close`, or no `state`) MUST pin `number`, a literal or `{ input: name }`; only `state: reopen` may leave the issue to the request (`UNSUPPORTED_OUTPUT`). A conforming executor **MUST** also refuse a `close` at the write stage when the declaration has no pin, and refuse one that names an issue other than the pin. The repository (or Linear team) of a `close` MUST resolve from the declaration's `target`, else `GITHUB_REPOSITORY` (GitHub); never from the intent. With none, the executor MUST refuse the close ("close needs a pinned repository"), and MUST refuse one naming a different repository. The same holds for every GitHub output that pins `number`: its repository MUST resolve from the declaration's `target` (a literal, or the run input it names when that input is not empty), else `GITHUB_REPOSITORY`, never from the intent; with none, the executor MUST refuse the write ("pinned output needs a trusted repository").
+
+**The write stage.** After the node succeeds and every evaluator passes, the executor checks each intent, in order: the type is declared; it is inside the workflow's `safe_outputs.allow`; the actor is trusted; it has not expired; a skill can apply it; its target matches the pin; its issue or PR matches the `number` pin (an intent with no number takes the pin, and a pin whose input is empty refuses the write); it has the fields its type needs and fits the size limits; its labels are allowed; for `issue_state`, its `state` is `reopen` or `close` and inside the declared `state`; the title prefix is applied; it is not a duplicate of a write already accepted this run; and the node's and the run's caps have room. Every check is deterministic. When `safe_outputs.screen` is on, one model call then reviews the writes that passed, and anything other than an exact `ALLOW` vetoes them. The screen can veto a write; it can never authorize one.
+
+A conforming executor:
+
+- **MUST NOT** give the agent any way to perform a declared output itself other than `emit_output` (unless the node also declares `permissions: write`).
+- **MUST** apply only the final attempt's intents when a node retries after an eval failure, and **MUST NOT** apply intents from a node that ended `failed`.
+- **MUST** count caps per run, not per visit.
+- **MUST** fail the node when an apply call fails. A refused, skipped or vetoed intent does not fail the node.
+- **MUST** record one receipt per intent on the node result (`outputs`: type, via, status, reason, target, ref, url). `ref` and `url` are what the apply call returned (issue number or identifier, web URL). Receipts carry no titles or bodies.
+- **MUST** expose the receipts to later nodes as `context.<node>.safe_outputs`, and **MUST NOT** let the agent's own output data set or shadow that field.
+- **MUST** refuse an `issue_state` intent that names no issue and has no `number` pin (it never defaults to an issue), **MUST** refuse any `close` whose declaration has no `number` pin, and **MUST** verify a Linear issue belongs to the declared `target` team before changing it. An `issue_state` write **MUST** be idempotent: reopening an open issue or closing a closed one changes nothing. A dedupe key for it includes the `state`, so a reopen and a close of one issue are different writes.
+- Under a dry run, `safe_outputs.staged`, or the CLI `--stage` flag, **MUST** print what would be written and write nothing.
+- **MUST** reject a `slack_message` or `email` output that does not pin `target` (a Slack channel id or an email address, literal or `{ input: name }`), and **MUST** refuse an intent whose destination differs from the pin. These have no provider lookup: a send whose outcome is unknown **MUST NOT** be repeated.
+
+```yaml
+report:
+  name: File the crash
+  instruction: If the logs show a new crash, file one issue with the stack trace.
+  skills: [github, sentry]
+  outputs:
+    - type: issue
+      title_prefix: "[sweny] "
+      labels: [sweny, crash]
+      max: 1
+```
+
 ## Fail Soft
 
 When `fail_soft: true` and the node fails at the agent level (turn cap reached, early termination, runtime error), the executor downgrades the result to `status: "success"`, sets `fail_soft: true` in the result data, preserves the original error under `data.error`, and proceeds with routing so downstream nodes can work with whatever partial output exists.
@@ -126,6 +249,27 @@ A conforming executor:
 - When the field is absent or `false`, a failed node fails the workflow as before.
 
 Typical use: a best-effort context-gathering node whose downstream consumer has its own tools and can compensate for incomplete context.
+
+## Failure Handling (`on_fail`)
+
+A node that ends with status `failed` (agent failure, exhausted eval retries not
+softened by `fail_soft`, or a failed [`requires`](#requires) check) HALTS the
+workflow by default (`on_fail: halt`). The failed result stays in the results,
+so callers see the run as failed. Set `on_fail: continue` to route past the
+failure instead; use it only where the node's outgoing edges are safe to take
+after a failure (for example an unconditional edge to a notify node).
+
+This is distinct from `requires.on_fail`, which picks how a failed pre-condition
+is recorded (`fail` or `skip`).
+
+### Fail-closed routing
+
+When a node has conditional outgoing edges, the engine asks the model which
+edge applies. If that route evaluation fails (SDK error, timeout, or an
+unparseable answer), the engine does NOT pick a conditional edge. It takes the
+node's default (unconditional) edge if one exists; otherwise it throws
+`RouteEvaluationError` and the run terminates. Route and reflection calls run
+with all built-in tools disabled and no MCP servers.
 
 ## Rules & Context
 
@@ -314,6 +458,12 @@ A conforming executor:
 - **MUST** request structured output from the AI model conforming to this schema when `output` is present.
 - The structured output becomes the node's result data, available to downstream nodes via [context accumulation](/execution#context-accumulation).
 - When `output` is absent, the node's result data is implementation-defined.
+- **SHOULD** validate the result against the whole schema, at every depth (nested objects, arrays of objects, `enum`, `required` at any depth, `additionalProperties`), with one validator whatever AI model or harness produced it, and name each problem by its exact path (`findings[1].severity`). When the result is broken, it **SHOULD** ask the agent once more, naming each path. A result still broken after that fails the node, except a problem under a field an expression routes on: see [Routing outcome](/edges#routing-outcome).
+- The dialect is JSON Schema 2020-12 unless the schema names another in `$schema` (draft-04, draft-06, draft-07 and 2019-09 are supported). `format` is an annotation and is not asserted. Free-text prose a harness adds next to the structured answer (a `summary`) is not part of the checked result unless the schema declares it.
+- A problem names the path and the rule it broke (`url: must match pattern "^https://"`), never the emitted value: output can carry secrets.
+- Output nested deeper than 64 levels, or holding more than 100,000 values, is not checked; that is a problem in itself. A check that cannot run fails that node with an `output validation error`, never the run.
+- **Deprecated:** a schema the validator cannot compile (array-form `items` without a draft-07 `$schema`, an unresolvable `$ref`, a property-level `required: true`, an unknown `type`) still loads, with an `OUTPUT_SCHEMA_FALLBACK` warning naming the node and the validator's message. That node keeps the earlier check: top-level `required` fields, and the `type` and `enum` of each top-level property, where only a missing field fails the node. A future minor will refuse to load such a schema.
+- **MAY** honor `x-sweny-count-of` on an integer property: `{ array, where?, non_empty? }` names a top-level array of objects, the values each counted item's fields must have (`where: { field: [allowed, ...] }`) and the fields that must be non-empty strings (`non_empty: [field]`). A value that differs from that count is broken. Keywords starting with `x-` are removed from the schema handed to the AI model.
 
 ## Requires
 
@@ -344,6 +494,10 @@ Paths resolve against the cross-node context map:
 { input: <runtime input>, [priorNodeId]: <data of prior node>, ... }
 ```
 
+`requires` always reads every prior node's full data, whatever the workflow's
+[`context_mode`](/execution#what-a-node-receives): a gate on a field the
+output schema does not declare still resolves.
+
 The grammar is identical to [eval paths](#path-grammar): dotted segments,
 `[*]` wildcards, optional `all:` / `any:` prefix.
 
@@ -360,8 +514,10 @@ The grammar is identical to [eval paths](#path-grammar): dotted segments,
 | `fail` (default) | `failed`      | `{ error: "requires failed: ..." }`           |
 | `skip`           | `skipped`     | `{ skipped_reason: "requires not met: ..." }` |
 
-In both cases the LLM is not invoked. Routing continues normally — edges
-with `when` conditions can read the failure status and route around it.
+In both cases the LLM is not invoked. A `skipped` node continues to routing
+normally. A `failed` node follows the node-level `on_fail` policy (see
+[Failure Handling](#failure-handling-on_fail)): by default the workflow halts.
+Set `on_fail: continue` on the node to route past the failure.
 
 ### Example
 
@@ -412,7 +568,7 @@ Each entry in `eval` is an **Evaluator** with these fields:
 
 | Field       | Required                          | Applies to      | Description                                                                                                        |
 | ----------- | --------------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `name`      | REQUIRED                          | all kinds       | Stable identifier for the evaluator. Used in result objects and retry preambles.                                   |
+| `name`      | REQUIRED                          | all kinds       | Stable identifier for the evaluator, unique within the node. Used in result objects and retry preambles.           |
 | `kind`      | REQUIRED                          | all kinds       | One of `value`, `function`, `judge`.                                                                               |
 | `rule`      | REQUIRED for `value` / `function` | value, function | The deterministic rule. See per-kind shapes below.                                                                 |
 | `rubric`    | REQUIRED for `judge`              | judge           | Natural-language rubric the judge model evaluates against the node's data and trace.                               |
@@ -463,9 +619,114 @@ A tool "was called and succeeded" when it appears in the node's tool-call trace 
 
 The `function` kind is also the natural home for any future code-based check (for example, "the diff touched fewer than 10 files"). v1 covers tool-call assertions; the kind is intentionally named `function` rather than `tool_call` to leave that door open.
 
+#### `output_grounded`: ids and links the agent actually saw
+
+A `function` rule that fails the node when its output cites an id or URL the agent never saw. Every URL and id it checks must appear in the evidence: the outputs of the node's own successful read-tool calls, the node's instruction with its rules and context sources, and, by default, the workflow input and the prior nodes' context the prompt was given. It is deterministic and makes no model call.
+
+```yaml
+eval:
+  - name: cites_only_seen
+    kind: function
+    rule:
+      output_grounded:
+        paths: ["items[*].body"] # scan these strings (default: the whole output)
+        ids: ["items[*].ticket_id"] # each value here is one id, checked whole
+        allow: ["https://docs.example.com/runbook"] # constants that always pass
+        inputs: true # the workflow input is evidence (default)
+        stale: true # see below (default false)
+```
+
+`output_grounded: {}` is a valid rule: it scans every string in the output for URLs and `owner/repo#N` refs. Issue keys are checked in prose only when `patterns` lists `issue_key` (prose is full of `UTF-8` and `SHA-256`), and always at `ids` paths. A failure names each offending value and its path:
+
+```
+eval failed (policy: all_pass):
+  - cites_only_seen (function): output_grounded: 1 value(s) not grounded (evidence: tool outputs, instruction, inputs, prior context): items[2].body "https://github.com/acme/api/pull/918"
+```
+
+| Field      | Type     | Default             | Meaning                                                                                                                                                                    |
+| ---------- | -------- | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `paths`    | string[] | whole output        | [Paths](#path-grammar) whose strings are scanned with `patterns`. A malformed path fails the rule; one that resolves to nothing passes with a warning.                     |
+| `ids`      | string[] | none                | Paths whose string or number values are each one id, checked whole (for ids no pattern recognizes, like `4821`).                                                           |
+| `patterns` | string[] | `url`, `github_ref` | `url`, `github_ref` (`owner/repo#123`), `issue_key` (`ENG-123`), or a JavaScript regex source; its first capture group is the id when it has one. `[]` turns the scan off. |
+| `allow`    | string[] | none                | Constants that always pass. Exact match; URLs are compared normalized.                                                                                                     |
+| `tools`    | string[] | every read tool     | Only these tools' outputs count as evidence, whatever their class. See [Which tools count](#which-tools-count).                                                            |
+| `inputs`   | boolean  | `true`              | The workflow input counts as evidence. `false` requires every id to come from a tool, the instruction or a prior node.                                                     |
+| `context`  | boolean  | `true`              | Prior nodes' context counts as evidence. The node's own earlier visit (in a loop) never does.                                                                              |
+| `stale`    | boolean  | `false`             | Fail an id seen only in the input, instruction or prior context when this node's tools returned other ids of the same kind and not this one.                               |
+| `quotes`   | object[] | none                | Values that must be copied verbatim from a tool's output. See [Quotes](#quotes-copied-verbatim-from-a-tool).                                                               |
+
+Matching rules:
+
+- A URL is `http://` or `https://` in any case, or a scheme-less `github.com/...` or `<site>.atlassian.net/...` link. It matches when its normalized form does: scheme and host lowercased, default port and trailing slash dropped, path, query and fragment kept as written. A cited fragment (`#issuecomment-99`) must have been seen; a link without one is grounded by its page with or without a fragment. Sentence punctuation after a URL in prose is not part of it.
+- Every pattern reads the whole string, so an id inside a URL's path, query or fragment is checked on its own as well.
+- An `owner/repo#N` ref also matches a `/owner/repo/issues/N` or `/owner/repo/pull/N` URL a tool returned.
+- Scanned ids match as whole tokens in evidence values or object keys: `ENG-12` is not grounded by `ENG-123`.
+- A value at an `ids` path matches evidence values only, never object keys. A number there must equal a whole evidence value: `48` is not grounded by `4821` or by `"PR 48 merged"`.
+- Only successful calls count. A tool's input is never evidence, and neither is an error output.
+- A custom pattern runs over the node's output only, never over tool outputs, so a slow regex cannot stall on a large result.
+
+##### Which tools count
+
+With no `tools`, a call counts only when its tool reads:
+
+- sweny's own skill tools by their declared `access`: `read` counts, `write` (or undeclared) does not.
+- Never: shells (`Bash`, `shell`), subagents (`Task`, `Agent`), file writers (`Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `apply_patch`), `TodoWrite`, `StructuredOutput` and the safe-output tool `emit_output`. Their results echo what the agent gave them.
+- Any other tool, built-in or MCP, unless its name says it writes, sends or runs (`create_`, `update_`, `save_`, `add_`, `post`, `send`, `comment`, `run_`, `exec`, `echo` and the like). A read tool with such a name (`run_query`) must be named in `tools`.
+
+`tools` names the calls that count, whatever their class. A bare name matches sweny's own tools and built-ins only. An MCP tool is named with its server, `linear/get_issue` or `mcp__linear__get_issue`, so another server's `get_issue` never satisfies it. Skill aliases do not apply. Claude Code and Codex report the server; on pi and ACP an MCP tool reads like a built-in, so name it bare there.
+
+##### Quotes: copied verbatim from a tool
+
+A `quotes` entry checks that every value at its `path` appears, as one substring, in a single string of a tool's output. Only successful calls count; the input, the instruction and prior context never do. For example, a review node can require every quoted line to come from the patch the tool returned:
+
+```yaml
+eval:
+  - name: quotes_are_from_the_patch
+    kind: function
+    rule:
+      output_grounded:
+        patterns: [] # quotes only; no id scan
+        quotes:
+          - path: notes[*].quote
+            tools: [github_get_pr_patches]
+            whitespace: trim # default
+            min_length: 8 # default
+```
+
+| Field        | Type     | Default                                | Meaning                                                              |
+| ------------ | -------- | -------------------------------------- | -------------------------------------------------------------------- |
+| `path`       | string   | required                               | [Path](#path-grammar); every string or number under it is one quote. |
+| `tools`      | string[] | the rule's `tools`, else any read tool | The tools the quote must come from, named as in `tools` above.       |
+| `whitespace` | string   | `trim`                                 | `exact`, `trim` or `collapse`, below.                                |
+| `min_length` | integer  | `8`                                    | Shortest quote accepted, counted after the whitespace rule.          |
+
+Whitespace rules:
+
+- `exact`: byte for byte. `"name: deploy "` is not found in `"name: deploy\n"`.
+- `trim`: the quote's leading and trailing whitespace is ignored; inside it, every character must match.
+- `collapse`: every run of spaces, tabs and newlines, in the quote and in each tool output string, counts as one space, and the quote is trimmed. `"alpha beta gamma"` is found in `"alpha\t\tbeta\n  gamma"`.
+
+A quote that is empty or only whitespace fails, and so does one shorter than `min_length`. A quote never spans two strings of the output (two array items, two fields). Object keys are not quotable.
+
+```
+  - quotes_are_from_the_patch (function): output_grounded: 1 quote(s) not found verbatim in github_get_pr_patches output (whitespace: trim): notes[1].quote "uses: acme/deploy@v3"
+```
+
+A configured path (`paths`, `ids` or a quote's `path`) that resolves to nothing passes, with `warning: nothing at <path>` in the result's reasoning, so a renamed field shows up instead of passing silently.
+
+Limits, stated plainly:
+
+- **Read tools are judged by name.** sweny knows its own tools' access; for other tools the default goes by the name. A read tool with a writer's name is skipped until you name it in `tools`, and a writer with a reader's name counts. Name the tools you trust when it matters.
+- **What a reader returned is evidence, whoever wrote it.** `WebFetch` output counts, and so does an MCP tool that returns what a third party wrote. Grounding proves the agent saw the id, not that the source is right.
+- **The author's text is trusted.** The instruction, rules and context sources are evidence, including any workflow input interpolated into them.
+- **Grounding is per node.** A prior node's output is evidence for the next node even if that node invented it. Put the evaluator on the node that first produces the id.
+- **`stale` is a heuristic.** "Same kind" means the same issue-key prefix, the same `owner/repo`, or the same URL collection (the URL minus its last path segment and fragment). It catches "the input names OPS-7, and the open-tickets listing this node fetched does not include it". A paginated or filtered listing can flag a valid id, which is why it is opt-in. It does not detect a changed status or title on an id the tool did return, and ids from custom patterns are never stale.
+- **Short ids are weak.** A non-numeric whole value like `A` is grounded by any `A` token in an evidence value. The check is strongest on URLs and prefixed keys.
+- **Retries and resume.** The evaluated attempt's own tool calls are the evidence; each retry is checked against its own, and the retry note (which repeats the failure) is never evidence. Tool outputs are held in memory for the check and never journaled. The verdict is journaled like any other `EvalResult`, so a node replayed on resume keeps it and is not re-checked; a node that re-runs on resume is checked against its new tool outputs.
+
 #### `judge`: LLM-as-judge
 
-Calls a small Claude model with the node's data, the node's tool-call trace, and the author's rubric. The judge returns a single verdict word (default `yes` / `no`) plus a short reasoning string. Use when the contract is conditional, semantic, or otherwise outside the reach of a deterministic rule.
+Calls a small, fast model through the node's agent harness with the node's data, the node's tool-call trace, and the author's rubric. The judge returns a single verdict word (default `yes` / `no`) plus a short reasoning string. Use when the contract is conditional, semantic, or otherwise outside the reach of a deterministic rule.
 
 ```yaml
 eval:
@@ -564,11 +825,12 @@ When a path contains `[*]` and resolves successfully:
 
 #### Model selection
 
-Three layers of override, narrowest wins:
+Three layers of override, narrowest wins, then the harness default:
 
 1. Evaluator-level `model` field on a `judge` evaluator.
 2. Node-level `judge_model` field.
-3. Workflow-level `judge_model` field. Default `claude-haiku-4-5`.
+3. Workflow-level `judge_model` field.
+4. The executor's default: a small, fast model chosen by the agent harness (Claude Code uses `claude-haiku-4-5`; an agent with no judge default uses the model it is already configured with).
 
 Judges return a single token verdict, so a small fast model is the right default.
 
@@ -589,6 +851,7 @@ When the judge response cannot be parsed for the `pass_when` token (model return
 A conforming executor:
 
 - **MUST** evaluate every declared evaluator (no fast-fail), so the workflow author sees every problem in one pass.
+- **MAY** run a node's evaluators concurrently, since none depends on another. The reference executor does, so N judges cost one judge's wall time.
 - **MUST** populate `NodeResult.evals` with one [EvalResult](#evalresult-type) per evaluator, in the order they were declared.
 - **MUST** mark the node failed under `eval_policy: all_pass` if any evaluator fails. The node's `error` message is a structured list, one line per failing evaluator: `name (kind): reasoning`.
 - **MUST NOT** run `eval` when the AI model already failed the node. Eval only runs against successful node executions.
@@ -732,7 +995,7 @@ Triggered ONLY by eval failure, not by tool/API errors and not by
 
 ```yaml
 retry:
-  max: integer                      # ≥ 1
+  max: integer                      # 1-10
   instruction:                      # optional
     | string                        # static preamble
     | { auto: true }                # LLM-generated diagnosis (default prompt)
@@ -745,7 +1008,7 @@ retry:
 | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | (omitted)                 | Default preamble: a structured list of failing evaluators (`name (kind): reasoning`, one per line) followed by "Fix and try again." |
 | `"static text"`           | Author's text + the structured failing-evaluator list appended.                                                                     |
-| `{ auto: true }`          | Executor calls `claude.ask` with a default reflection prompt; the response becomes preamble.                                        |
+| `{ auto: true }`          | Executor asks the agent harness (`ask`) with a default reflection prompt; the response becomes preamble.                            |
 | `{ reflect: "<prompt>" }` | Same as `auto`, but the author's `reflect` prompt is used as the diagnosis question.                                                |
 
 The preamble is prepended to the node's normal instruction so the LLM sees
@@ -754,7 +1017,7 @@ failure as feedback. Older errors are noise.
 
 ### Reflection failure
 
-If `claude.ask` throws or returns empty during autonomous mode, the
+If the reflection `ask` throws or returns empty during autonomous mode, the
 executor falls back to the default static preamble for that attempt and
 logs a warning. Reflection failure never escalates to a workflow failure.
 
@@ -765,6 +1028,11 @@ node (initial + N retries × 2 calls each). Workflow authors set the
 ceiling via `max`.
 
 ### Trace and observer events
+
+Each retry attempt also counts as one step against the workflow's
+`max_steps` budget, same as an ordinary node visit. When the budget is
+exhausted mid-retry, the node is recorded as failed and execution throws
+before any further LLM call (including autonomous reflection).
 
 Each attempt is recorded as its own `TraceStep` with a `retryAttempt`
 field (0-indexed). The executor emits a `node:retry` observer event

@@ -14,8 +14,8 @@ The Action and CLI are free and run in **your** environment — your CI runner, 
 | `@sweny-ai/studio` | `packages/studio` | npm | Visual DAG editor and execution monitor |
 | `@sweny-ai/mcp` | `packages/mcp` | npm | MCP server for Claude Code / Desktop |
 | — | `packages/plugin` | no (marketplace) | Claude Code plugin: skills, MCP tools, agent, hooks |
-| `@sweny-ai/action` | `packages/action` | no (private) | GitHub Action entrypoint — bundled into root `dist/` |
 | — | `packages/web` | no (private) | Docs site (Vercel → docs.sweny.ai) |
+| (composite) | `action.yml` (repo root) | no | GitHub Action entrypoint: a composite action that runs `sweny workflow run`. There is no action package and no JS bundle. |
 
 ### Execution Flow
 
@@ -32,23 +32,37 @@ All execution happens locally. The executor has an opt-in reporting path that em
 
 ### What "scoped tools" means
 
-Each node declares `skills`, and SWEny wires only those skills' MCP servers into that node's invocation. In that sense the MCP tool surface is scoped per node.
+Each node declares `skills`. MCP servers declared on those resolved skills are passed only to that node. Client-level MCP servers (including CLI catalog auto-wiring and explicit user configuration) remain available across the run.
 
-What SWEny does **not** scope: the underlying Claude Code subprocess runs with `permissionMode: "bypassPermissions"`, which keeps the built-in Bash/Read/Write/Edit tools available without permission prompting. This is intentional — SWEny targets CI-style autonomous runs where interactive approval is not an option, and the agent needs these capabilities to do the work. If you need a stricter sandbox, run the Action in a container that constrains the filesystem and network instead of looking for a flag inside SWEny.
+Built-in agent tools are an allow-list per node. On Claude Code a read-only node gets `Read`, `Grep` and `Glob`, and no web tool (a web search or fetch can carry repo data out); a write node adds `Bash`, `Write`, `Edit`, `NotebookEdit`, `WebFetch` and `WebSearch`, minus its `tools.deny` classes and `disallowed_tools` names. No node gets the subagent tools by default (nothing shows a subagent is held to its parent's tool list; a write node opts in with `permissions.allow: [subagent]`), nor agent messaging, scheduling, remote triggers, notifications, worktrees or other built-ins. pi gets the same list through `--tools`. Codex has no built-in allow-list, so SWEny turns off the Codex built-ins it knows (subagents included unless allowed) and reports the rest; an ACP agent keeps all its own built-ins, so strict policy refuses its write nodes. When every MCP server loads its tools up front (SWEny's own tools always do; a node's skill servers do unless their config sets `alwaysLoad: false`), tool search is off, so the tools a node must call are on its first turn. The allowed tools run without permission prompting (`permissionMode: "bypassPermissions"`): SWEny targets CI-style autonomous runs where interactive approval is not an option. For a stricter boundary, use the agent sandbox or run the Action in a container that constrains the filesystem and network.
 
-`eval` evaluators are the primary mechanism for making a node's behavior auditable. Each node declares a list of named evaluators with `kind: value | function | judge`. `function` rules (`any_tool_called`, `all_tools_called`, `no_tool_called`) and `value` rules (`output_required`, `output_matches`) are checked deterministically against the recorded tool outcomes and structured output. `judge` evaluators call a small Claude model with a rubric for the conditional and semantic cases the deterministic kinds can't express. See [spec.sweny.ai/nodes/#eval](https://spec.sweny.ai/nodes/#eval).
+`eval` evaluators are the primary mechanism for making a node's behavior auditable. Each node declares a list of named evaluators with `kind: value | function | judge`. `function` rules (`any_tool_called`, `all_tools_called`, `no_tool_called`) and `value` rules (`output_required`, `output_matches`) are checked deterministically against the recorded tool outcomes and structured output. When a node fails only because its agent never called tools that `any_tool_called` or `all_tools_called` require, and every one of them is on the tool list the agent reported for that run, SWEny asks the agent once to do the step again and call them, before any `retry`. A tool the run withheld (dry run, staged run, `permissions: read`) is never asked for. That repair is part of the same node visit (no `max_steps` slot), and its spend counts. `judge` evaluators call a small, fast model through the node's agent with a rubric for the conditional and semantic cases the deterministic kinds can't express. See [spec.sweny.ai/nodes/#eval](https://spec.sweny.ai/nodes/#eval).
+
+### Agent harnesses
+
+Each node runs on a harness for the agent chosen with `--agent` (Action input `agent`): Claude Code (default), Codex, pi (experimental), or any [ACP](https://agentclientprotocol.com) agent via `acp:<command>` (experimental). The harness is the seam: SWEny's opinions (scoped env, skill credentials kept out of the agent, only the MCP servers SWEny injects, read-only dry runs, `tools.deny`, structured-output checks, turn limits, egress allowlist, timeouts) are enforced natively where the agent supports them, kept by SWEny where it does not (process sandbox, tool bridge, output parsing, watchdog), and otherwise reported as `degraded`; under `--harness-policy strict` (the default under GitHub Actions) a node whose policy the agent cannot enforce is refused. The per-agent table is in the [README](./README.md#agent-harnesses); the declared capabilities are in `packages/core/src/harness/capabilities.ts`.
 
 ### Skills
 
 Skills are composable tool bundles. Three types:
 
 - **Built-in** — set the credential, the skill is ready (e.g., `github`, `linear`, `sentry`, `datadog`)
-- **Custom** — author a `SKILL.md` with instructions and/or an MCP server declaration
+- **Custom**: author a `SKILL.md` with instructions and an optional MCP server declaration
 - **MCP** — any MCP-compatible server, wired per-node via skill config
 
 Custom skills are harness-agnostic: the same `SKILL.md` works in Claude Code, Codex, Gemini CLI, and SWEny.
 
 See [spec.sweny.ai/skills](https://spec.sweny.ai/skills/) for the formal specification.
+
+### Skill-declared MCP execution (#328)
+
+Skill MCP declarations are supported through the library executor, so CLI and library runs use the same path. `execute()` passes each node's resolved skill servers through `Claude.run({ mcpServers })`; custom implementations of `Claude` must honor that optional field. Caller-provided skills take precedence over inline definitions. Catalog defaults have lowest precedence, followed by node skill declarations, then explicit client MCP configuration. An omitted transport is inferred from `command` (stdio) or `url` (HTTP).
+
+MCP-only inline skills are rejected during workflow validation with an instruction-specific diagnostic. Add `instruction` describing how to use the server. Resolved caller-provided and discovered MCP-only skills remain supported. The MCP skill ID `sweny-core` is reserved for the engine; validation rejects external declarations using it before any node runs.
+
+Discovered `SKILL.md` stdio commands still require `SWENY_ALLOW_SKILL_STDIO_COMMAND=1`; discovery strips them otherwise. Inline workflow declarations and caller-provided skills are explicit configuration and do not use that discovery opt-in. Dry-run execution withholds all external MCP servers, including skill declarations and client overrides. The node `tools.allow`/`tools.deny` filter applies to in-process skill tools only; external MCP tools are not filtered by it.
+
+The regression test launches a local stdio fixture and calls its tool through the configs produced by `execute()` and `ClaudeClient`. The SDK/model boundary is deterministic; this test does not exercise a live Claude session.
 
 ### MCP Transport Standards and npx
 
@@ -74,7 +88,7 @@ as a community exception; revisit when Atlassian ships a first-party server).
 Currently http (no exception needed): Datadog, Linear, New Relic, BetterStack,
 PagerDuty.
 
-Users can override any auto-injected server with a pre-installed binary by setting
+Every stdio entry in the catalog launches `<package>@latest`, so the server version is whatever npm serves at run time. That is the trade the exception accepts. Users can override any auto-injected server with a pre-installed (or version-pinned) binary by setting
 `mcp-servers-json` in `.sweny.yml`.
 
 ---

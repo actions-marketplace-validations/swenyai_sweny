@@ -34,12 +34,6 @@ function baseConfig(overrides: Partial<CliConfig> = {}): CliConfig {
     observabilityCredentials: { file: {} },
     issueTrackerProvider: "file",
     linearApiKey: "",
-    linearTeamId: "",
-    linearBugLabelId: "",
-    linearTriageLabelId: "",
-    linearStateBacklog: "",
-    linearStateInProgress: "",
-    linearStatePeerReview: "",
     timeRange: "24h",
     severityFocus: "errors",
     serviceFilter: "*",
@@ -54,7 +48,6 @@ function baseConfig(overrides: Partial<CliConfig> = {}): CliConfig {
     noveltyMode: true,
     issueOverride: "",
     additionalInstructions: "",
-    serviceMapPath: ".github/service-map.yml",
     githubToken: "ghp_test",
     botToken: "",
     sourceControlProvider: "github",
@@ -63,7 +56,6 @@ function baseConfig(overrides: Partial<CliConfig> = {}): CliConfig {
     jiraApiToken: "",
     gitlabToken: "",
     gitlabProjectId: "",
-    gitlabBaseUrl: "https://gitlab.com",
     notificationProvider: "console",
     notificationWebhookUrl: "",
     sendgridApiKey: "",
@@ -76,10 +68,6 @@ function baseConfig(overrides: Partial<CliConfig> = {}): CliConfig {
     stream: false,
     verbose: false,
     bell: false,
-    cacheDir: ".sweny/cache",
-    cacheTtl: 86400,
-    noCache: false,
-    outputDir: ".sweny/output",
     mcpServers: {},
     workspaceTools: [],
     rules: [],
@@ -91,6 +79,82 @@ function baseConfig(overrides: Partial<CliConfig> = {}): CliConfig {
     ...overrides,
   };
 }
+
+describe("validateInputs: coding agent (honest --agent, #330)", () => {
+  it("accepts claude", () => {
+    const errors = validateInputs(baseConfig({ codingAgentProvider: "claude" }));
+    expect(errors.filter((e) => /agent/i.test(e))).toEqual([]);
+  });
+
+  it.each(["gemini", "openai", "bogus"])("rejects --agent %s: no adapter, so nothing would run it", (agent) => {
+    // Even with the matching vendor key present, an agent without an adapter
+    // must not pass validation: another agent would run under its name.
+    const errors = validateInputs(
+      baseConfig({ codingAgentProvider: agent, openaiApiKey: "sk-openai", geminiApiKey: "g-key" }),
+    );
+    const err = errors.find((e) => e.includes(`"${agent}"`));
+    expect(err).toBeDefined();
+    expect(err).toMatch(
+      /supported agents are "claude" \(headless Claude Code\), "codex" \(Codex CLI\), "pi" .*"acp:<command>"/,
+    );
+  });
+
+  it("accepts --agent pi without a key check: pi takes any provider's key, or a local model", () => {
+    const errors = validateInputs(baseConfig({ codingAgentProvider: "pi" }));
+    expect(errors.filter((e) => /agent|supported/i.test(e))).toEqual([]);
+  });
+
+  describe("codex (#331)", () => {
+    afterEach(() => vi.unstubAllEnvs());
+    const noLogin = () => vi.stubEnv("CODEX_HOME", fs.mkdtempSync(path.join(os.tmpdir(), "sweny-codex-home-")));
+
+    it("accepts codex with OPENAI_API_KEY or CODEX_API_KEY", () => {
+      noLogin();
+      for (const keys of [{ openaiApiKey: "sk-openai" }, { codexApiKey: "sk-codex" }]) {
+        const errors = validateInputs(baseConfig({ codingAgentProvider: "codex", ...keys }));
+        expect(errors.filter((e) => /agent|CODEX|OPENAI/i.test(e))).toEqual([]);
+      }
+    });
+
+    it("accepts codex with a stored codex login", () => {
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), "sweny-codex-home-"));
+      fs.writeFileSync(path.join(home, "auth.json"), "{}");
+      vi.stubEnv("CODEX_HOME", home);
+      const errors = validateInputs(baseConfig({ codingAgentProvider: "codex" }));
+      expect(errors.filter((e) => /CODEX|OPENAI/.test(e))).toEqual([]);
+    });
+
+    it("asks for a Codex credential when there is none", () => {
+      noLogin();
+      const errors = validateInputs(baseConfig({ codingAgentProvider: "codex" }));
+      expect(errors).toContain(
+        "Missing: CODEX_API_KEY or OPENAI_API_KEY, or a Codex login (`codex login`), for --agent codex",
+      );
+    });
+
+    it("reads coding-agent-provider: codex from .sweny.yml", () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "sweny-agent-"));
+      try {
+        fs.writeFileSync(path.join(dir, ".sweny.yml"), "coding-agent-provider: codex\n");
+        const config = parseCliInputs({}, loadConfigFile(dir));
+        expect(config.codingAgentProvider).toBe("codex");
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
+  it("CLI help advertises only agents with an adapter", () => {
+    for (const register of [registerTriageCommand, registerImplementCommand]) {
+      const cmd = register(new Command());
+      const opt = cmd.options.find((o) => o.long === "--agent");
+      expect(opt?.description).toMatch(/claude/);
+      expect(opt?.description).toMatch(/codex/);
+      expect(opt?.description).toMatch(/pi \(experimental\)/);
+      expect(opt?.description).not.toMatch(/gemini/i);
+    }
+  });
+});
 
 describe("validateInputs — notification provider", () => {
   it("accepts console (no credentials required)", () => {
@@ -290,30 +354,6 @@ describe("validateInputs — numeric bounds reject NaN", () => {
   it("rejects Infinity values", () => {
     const errors = validateInputs(baseConfig({ maxInvestigateTurns: Infinity }));
     expect(errors.some((e) => e.includes("max-investigate-turns"))).toBe(true);
-  });
-
-  it("rejects NaN cache-ttl (malformed --cache-ttl / cache-ttl:)", () => {
-    const errors = validateInputs(baseConfig({ cacheTtl: Number.NaN }));
-    expect(errors.some((e) => e.includes("--cache-ttl"))).toBe(true);
-  });
-
-  it("rejects a zero cache-ttl (below the minimum bound)", () => {
-    const errors = validateInputs(baseConfig({ cacheTtl: 0 }));
-    expect(errors.some((e) => e.includes("--cache-ttl"))).toBe(true);
-  });
-
-  it("accepts a sane cache-ttl", () => {
-    const errors = validateInputs(baseConfig({ cacheTtl: 86400 }));
-    expect(errors.some((e) => e.includes("--cache-ttl"))).toBe(false);
-  });
-});
-
-describe("parseCliInputs — cache-ttl parsing rejects junk", () => {
-  it("rejects a non-numeric --cache-ttl via validateInputs", () => {
-    const config = parseCliInputs({ cacheTtl: "abc" }, {});
-    expect(Number.isNaN(config.cacheTtl)).toBe(true);
-    const errors = validateInputs(config);
-    expect(errors.some((e) => e.includes("--cache-ttl"))).toBe(true);
   });
 });
 

@@ -515,6 +515,19 @@ describe("Zod schemas", () => {
       expect(() => nodeRetryZ.parse({ max: 1.5 })).toThrow();
     });
 
+    // #325: retry.max was unbounded (min(1) only), so a workflow author could
+    // declare an absurd retry budget (typo'd digit, copy-paste error) and burn
+    // unbounded model spend per node with no validation-time guard.
+    it("accepts max at the ceiling (10)", () => {
+      expect(() => nodeRetryZ.parse({ max: 10 })).not.toThrow();
+    });
+
+    it("rejects an absurd retry.max above the ceiling", () => {
+      expect(() => nodeRetryZ.parse({ max: 11 })).toThrow();
+      expect(() => nodeRetryZ.parse({ max: 1000 })).toThrow();
+      expect(() => nodeRetryZ.parse({ max: Number.MAX_SAFE_INTEGER })).toThrow();
+    });
+
     it("rejects { auto: false }", () => {
       expect(() => nodeRetryZ.parse({ max: 1, instruction: { auto: false } })).toThrow();
     });
@@ -648,9 +661,10 @@ describe("Zod schemas", () => {
       });
       expect(result.instruction).toBe("Follow our coding conventions...");
     });
-    it("accepts mcp-only skill", () => {
-      const result = skillDefinitionZ.parse({ mcp: { command: "npx", args: ["-y", "server"] } });
-      expect(result.mcp?.command).toBe("npx");
+    it.each([undefined, "", "  "])("rejects mcp-only skill with instruction %j", (instruction) => {
+      expect(() => skillDefinitionZ.parse({ instruction, mcp: { command: "npx", args: ["-y", "server"] } })).toThrow(
+        "Inline skill must provide a non-empty instruction",
+      );
     });
     it("accepts both instruction and mcp", () => {
       const result = skillDefinitionZ.parse({
@@ -662,7 +676,7 @@ describe("Zod schemas", () => {
     });
     it("rejects skill with neither instruction nor mcp", () => {
       expect(() => skillDefinitionZ.parse({ name: "Empty" })).toThrow(
-        "Inline skill must provide instruction, mcp, or both",
+        "Inline skill must provide a non-empty instruction",
       );
     });
   });
@@ -770,7 +784,7 @@ describe("Zod schemas", () => {
         nodes: { a: { name: "A", instruction: "Do A", model: "claude-haiku-4-5" } },
         edges: [],
       };
-      const result = workflowZ.parse(raw);
+      const result = workflowZ.parse(raw) as Workflow;
       expect(result.model).toBe("claude-opus-4-6");
       expect(result.nodes.a.model).toBe("claude-haiku-4-5");
     });
@@ -1023,6 +1037,51 @@ describe("validateWorkflow", () => {
     expect(errors).toContainEqual(expect.objectContaining({ code: "UNSUPPORTED_EVAL_POLICY", nodeId: "a" }));
   });
 
+  it("rejects two evaluators with one name in a node (DUPLICATE_EVALUATOR)", () => {
+    const parsed = parseWorkflow({
+      id: "p",
+      name: "P",
+      description: "",
+      entry: "a",
+      nodes: {
+        a: {
+          name: "A",
+          instruction: "Do A",
+          skills: [],
+          eval: [
+            { name: "called", kind: "function", rule: { all_tools_called: ["x"] } },
+            { name: "called", kind: "function", rule: { no_tool_called: ["y"] } },
+          ],
+        },
+      },
+      edges: [],
+    });
+    const errors = validateWorkflow(parsed).filter((e) => e.code === "DUPLICATE_EVALUATOR");
+    expect(errors).toEqual([
+      {
+        code: "DUPLICATE_EVALUATOR",
+        message: 'Node "a" declares two evaluators named "called"; evaluator names must be unique within a node',
+        nodeId: "a",
+      },
+    ]);
+  });
+
+  it("accepts one evaluator name in two different nodes", () => {
+    const evalOf = (name: string) => [{ name, kind: "function" as const, rule: { any_tool_called: ["x"] } }];
+    const parsed = parseWorkflow({
+      id: "p",
+      name: "P",
+      description: "",
+      entry: "a",
+      nodes: {
+        a: { name: "A", instruction: "Do A", skills: [], eval: evalOf("called") },
+        b: { name: "B", instruction: "Do B", skills: [], eval: evalOf("called") },
+      },
+      edges: [{ from: "a", to: "b" }],
+    });
+    expect(validateWorkflow(parsed).filter((e) => e.code === "DUPLICATE_EVALUATOR")).toEqual([]);
+  });
+
   it("validates triage workflow", () => {
     expect(validateWorkflow(triageWorkflow)).toEqual([]);
   });
@@ -1072,13 +1131,15 @@ describe("validateWorkflow", () => {
     expect(errors.filter((e) => e.code === "INVALID_INLINE_SKILL")).toEqual([]);
   });
 
-  it("accepts inline skills with mcp only", () => {
+  it("rejects inline skills with mcp only and explains the missing instruction", () => {
     const wf = {
       ...validWorkflow,
       skills: { "mcp-skill": { mcp: { command: "npx", args: ["-y", "server"] } } },
     };
     const errors = validateWorkflow(wf);
-    expect(errors.filter((e) => e.code === "INVALID_INLINE_SKILL")).toEqual([]);
+    expect(errors.filter((e) => e.code === "INVALID_INLINE_SKILL")).toEqual([
+      expect.objectContaining({ message: expect.stringMatching(/mcp-skill.*instruction/i) }),
+    ]);
   });
 });
 
@@ -1125,8 +1186,8 @@ describe("workflowJsonSchema", () => {
     expect(edgeProps.max_iterations.minimum).toBe(1);
   });
 
-  it("node items require name and instruction", () => {
+  it("node items require name; agent nodes an instruction", () => {
     expect((workflowJsonSchema.properties.nodes.additionalProperties as any).required).toContain("name");
-    expect((workflowJsonSchema.properties.nodes.additionalProperties as any).required).toContain("instruction");
+    expect((workflowJsonSchema.$defs as any).AgentNodeRules.required).toContain("instruction");
   });
 });

@@ -1,18 +1,18 @@
 ---
-title: SWEny
-description: Turn natural language into reliable AI workflows — describe a task, get a DAG, run it
+title: Workflows for coding agents
+description: SWEny runs DAG workflows on coding agents under one set of rules, and ends every run with a receipt.
 template: splash
 hero:
-  tagline: "Describe a task. Get a workflow. Run it."
+  title: SWEny
+  tagline: "Workflows for coding agents. One set of rules, a receipt for every run."
+  image:
+    file: ../../assets/hero.svg
+    alt: A two-node SWEny workflow, survey then explain, beside the receipt ticket its run prints, stamped ENV SCOPED and SANDBOXED.
   actions:
     - text: Get Started
       link: /getting-started/quick-start/
       icon: right-arrow
       variant: primary
-    - text: Browse Marketplace
-      link: https://marketplace.sweny.ai
-      icon: external
-      variant: secondary
     - text: View on GitHub
       link: https://github.com/swenyai/sweny
       icon: external
@@ -21,71 +21,32 @@ hero:
 
 import { Card, CardGrid, LinkCard } from "@astrojs/starlight/components";
 
-```bash
-npm install -g @sweny-ai/core
-```
+## Your first run
 
-SWEny uses [Claude](https://claude.ai/) as its AI engine. You'll need an Anthropic API key, OAuth token, or authenticated Claude Code instance.
+SWEny runs nodes on Claude Code by default; Codex is shipped and pi and ACP agents are experimental (see [Agents and policies](/getting-started/agents-and-policies/)). Before you start, credentials by agent: Claude Code needs a `CLAUDE_CODE_OAUTH_TOKEN`, an `ANTHROPIC_API_KEY`, or a Claude Code login; Codex needs `CODEX_API_KEY` or `OPENAI_API_KEY`, or a `codex login`; pi needs the API key of the model provider it calls; ACP agents authenticate on their own (pass their key var through `SWENY_ENV_PASSTHROUGH`).
 
 ```bash
-sweny workflow create "scan our repo for security issues, check dependencies \
-  for vulnerabilities, and create Linear tickets for anything critical"
+npx @sweny-ai/core new      # pick a named workflow; explain-repo needs no skill credentials
+npx @sweny-ai/core check    # preflight: is your agent logged in?
+npx @sweny-ai/core workflow run .sweny/workflows/explain-repo.yml
 ```
 
-```
-GitHub Security Audit
+Install once with `npm install -g @sweny-ai/core` and the binary is `sweny`. The run ends with an answer and a receipt: nodes, tool calls, duration, tokens, cost, and the policy the agent ran under. Then `sweny runs` lists your history and `sweny runs diff` shows what changed between two runs.
 
-┌─────────────────────────────────┐
-│ ○ Scan Commits for Secrets      │
-└───────────────┬─────────────────┘
-                │
-┌───────────────▼─────────────────┐
-│ ○ Scan Deps for Vulnerabilities │
-└───────────────┬─────────────────┘
-                │
-┌───────────────▼─────────────────┐
-│ ○ Compile Security Report       │
-└───────────────┬─────────────────┘
-                │
-┌───────────────▼─────────────────┐
-│ ○ Create Linear Tickets         │
-└─────────────────────────────────┘
+Want to watch it first? `sweny try` replays a recorded demo with no login and no network. It is sample data, not a real run.
 
-Save to security_audit.yml? [Y/n/refine]
-```
-
-```bash
-sweny workflow run .sweny/workflows/github_security_audit.yml
-```
-
-```
-✓ [1/4] Scan Commits for Exposed Secrets   12s
-  ↳ Searched 847 commits, 0 secrets found
-✓ [2/4] Scan Dependencies for Vulns        28s
-  ↳ 2 critical CVEs in transitive deps
-⠹ [3/4] Compile Security Report            6s
-  ↳ Analyzing findings…
-```
-
-That's it. One sentence in, a full workflow out. No YAML to write, no boilerplate, no config.
-
-Don't like the result? Edit it the same way you created it:
-
-```bash
-sweny workflow edit security_audit.yml "add a quality gate that rejects \
-  vague findings, and loop back to re-scan if rejected"
-```
+[Full quick start](/getting-started/quick-start/)
 
 ---
 
 ## Built-in workflows
 
-SWEny ships two production-ready workflows you can run immediately:
+SWEny ships two built-in workflows you can run immediately:
 
 <CardGrid>
   <Card title="Triage" icon="warning">
     Monitors your observability platform for errors, investigates root causes, creates issues, writes fixes, and opens
-    PRs — automatically. [Learn more](/workflows/triage/)
+    PRs, automatically. [Learn more](/workflows/triage/)
   </Card>
   <Card title="Implement" icon="rocket">
     Takes an existing issue, analyzes the codebase, writes a fix, opens a PR, and notifies your team. Trigger it
@@ -98,22 +59,22 @@ sweny triage --dry-run          # investigate production errors
 sweny implement ENG-123         # fix a tracked issue and open a PR
 ```
 
-Or [build your own](/workflows/custom/) from a single sentence with `sweny workflow create`.
+Or [build your own](/workflows/custom/) from a single sentence with `sweny new` ("Describe your own").
 
 ## E2E browser testing
 
-Generate AI-driven end-to-end tests for any web app — no test scripts to write:
+Generate AI-driven end-to-end tests for any web app, no test scripts to write:
 
 ```bash
 sweny new e2e        # wizard asks about your flows → generates workflow YAML
 sweny workflow run   # AI agent drives a real browser to test your app
 ```
 
-The wizard supports 7 flow types — registration, login, purchase, onboarding, upgrade, cancellation, and custom. Each generates a self-contained workflow with auto-generated test credentials and optional cleanup. [Get started with E2E testing](/cli/e2e/)
+The wizard supports 7 flow types: registration, login, purchase, onboarding, upgrade, cancellation, and custom. Each generates a self-contained workflow with auto-generated test credentials and optional cleanup. [Get started with E2E testing](/cli/e2e/)
 
 ## Beyond DevOps
 
-SWEny workflows aren't limited to triage and fixes. Teams use them to replace brittle data pipelines, automate research, and build quality-gated extraction systems.
+SWEny workflows aren't limited to triage and fixes. They can also drive data extraction, research, and quality-gated pipelines.
 
 <CardGrid>
   <Card title="Data Pipelines" icon="document">
@@ -132,38 +93,33 @@ SWEny workflows aren't limited to triage and fixes. Teams use them to replace br
 
 ## Run it on a schedule
 
-Deploy any workflow to GitHub Actions with three secrets and a cron schedule. SWEny monitors your production errors and opens fix PRs while you sleep.
+Recurring packs (`weekly-digest`, `dependency-drift`, `pr-risk-review`) are read-only workflows with a GitHub Actions trigger. `sweny new --template weekly-digest` writes both files. Run it once locally first, then commit them.
 
 ```yaml
-# .github/workflows/sweny-triage.yml
-- uses: swenyai/triage@v1
+# .github/workflows/sweny-weekly-digest.yml (written by sweny new)
+- uses: swenyai/sweny@v5
   with:
+    workflow: .sweny/workflows/weekly-digest.yml
     claude-oauth-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-    observability-provider: sentry
-    sentry-auth-token: ${{ secrets.SENTRY_AUTH_TOKEN }}
 ```
 
-[Full Action guide](/action/) — setup, scheduling, and service maps.
+[Packs](/workflows/packs/) and the [Action guide](/action/): setup, scheduling, and service maps.
 
 ## Use it from Claude Code
 
-Install the [Claude Code plugin](/advanced/mcp-plugin/) and get slash commands, MCP tools, and a startup hook — without leaving your conversation:
+Install the [Claude Code plugin](/advanced/mcp-plugin/) and get slash commands, MCP tools, and a startup hook, without leaving your conversation:
 
 ```
 /plugin marketplace add swenyai/sweny
 /plugin install sweny@sweny-official
 ```
 
-Then type `/sweny:triage`, `/sweny:implement ENG-123`, `/sweny:e2e-run`, or any of the 11 available commands. Claude can also autonomously delegate tasks to SWEny's DAG executor via MCP tools.
+Then type `/sweny:triage`, `/sweny:implement ENG-123`, `/sweny:e2e-run`, or any of the 9 available commands. Claude can also autonomously delegate tasks to SWEny's DAG executor via MCP tools.
 
 ## Connect to your stack
 
-SWEny connects to the tools you already use — GitHub, Linear, Sentry, Datadog, BetterStack, Slack, and more — through built-in [skills](/skills/) and [MCP servers](/advanced/mcp-servers/). Set an API key and the skill is ready. Bring your own MCP servers to connect anything else.
+SWEny connects to the tools you already use (GitHub, Linear, Sentry, Datadog, BetterStack, Slack, and more) through built-in [skills](/skills/) and [MCP servers](/advanced/mcp-servers/). Set an API key and the skill is ready. Bring your own MCP servers to connect anything else.
 
 ## Studio
 
-[Studio](/studio/) is a visual DAG editor and live execution monitor. Design workflows by dragging nodes, or watch running workflows execute node-by-node in real time. Pass `--stream` to any CLI run to pipe events into Studio.
-
-## Workflow Marketplace
-
-**[marketplace.sweny.ai](https://marketplace.sweny.ai)** — a community catalog of ready-to-run SWEny workflows. Browse by category, copy a workflow into `.sweny/workflows/`, customize the steps, and run it. The CLI and Action are free and always will be.
+[Studio](/studio/) is a visual DAG editor. Run it from a repo checkout with `npm run dev -w @sweny-ai/studio`. Live mode connects to a WebSocket or SSE event URL you provide and overlays node state as events arrive.

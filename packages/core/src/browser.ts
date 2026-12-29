@@ -20,11 +20,14 @@ export type {
   SkillCategory,
   Tool,
   ToolContext,
+  ToolRunContext,
   ConfigField,
   JSONSchema,
   Workflow,
   Node,
   Edge,
+  EdgeWhen,
+  WhenExpression,
   NodeResult,
   ToolCall,
   ExecutionEvent,
@@ -45,6 +48,7 @@ export type {
   NodeSources,
   EvalPolicy,
   RequiresOnFail,
+  NodeOnFail,
   McpTransport,
   WorkflowType,
   SkillHarnessKey,
@@ -60,6 +64,7 @@ export {
   EVALUATOR_KINDS,
   EVAL_POLICIES,
   REQUIRES_ON_FAIL,
+  NODE_ON_FAIL,
   MCP_TRANSPORTS,
   SKILL_CATEGORIES,
   SKILL_HARNESSES,
@@ -91,6 +96,10 @@ export type { SkillValidationResult } from "./skills/index.js";
 export {
   workflowZ,
   nodeZ,
+  mapNodeZ,
+  childWorkflowZ,
+  workflowNodeZ,
+  isAgentNode,
   edgeZ,
   skillZ,
   parseWorkflow,
@@ -98,8 +107,35 @@ export {
   workflowJsonSchema,
   skillJsonSchema,
 } from "./schema.js";
-export type { WorkflowError } from "./schema.js";
+export type { WorkflowError, ParsedWorkflowNode, ParsedAgentNode, ParsedMapNode } from "./schema.js";
+
+// Deterministic `when` expressions (#461). Pure, browser-safe.
+export {
+  isWhenExpression,
+  whenLabel,
+  parseExpression,
+  evaluateExpression,
+  checkExpression,
+  ExpressionSyntaxError,
+} from "./when.js";
+export type { ExprNode, ExpressionScope, ExpressionResult } from "./when.js";
 
 // Studio adapter
 export { workflowToFlow, flowToWorkflow, applyExecutionEvent, exportAsTypescript, getSkillCatalog } from "./studio.js";
 export type { FlowNode, SkillNodeData, FlowEdge } from "./studio.js";
+
+// Visual tokens (#479): palette, color roles, glyphs, diagram classDefs. No
+// imports, no chalk: Studio and the docs site share them with the CLI.
+export {
+  SWENY_TAGLINE,
+  PALETTE,
+  ROLE_COLORS,
+  SURFACE_COLORS,
+  GLYPHS,
+  SPINNER_FRAMES,
+  SPINNER_INTERVAL_MS,
+  TICKET_BOX,
+  MERMAID_CLASS_DEFS,
+  MERMAID_EDGE_STYLES,
+} from "./theme.js";
+export type { ColorRole, GlyphKey, GlyphSet, TicketBox, DiagramNodeStatus } from "./theme.js";

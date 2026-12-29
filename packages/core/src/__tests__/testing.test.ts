@@ -156,7 +156,7 @@ describe("MockClaude", () => {
       expect(chosen).toBe("alt");
     });
 
-    it("defaults to first choice when no route is scripted", async () => {
+    it("returns null (fails closed) when no route is scripted", async () => {
       const claude = new MockClaude({ responses: { a: { data: {} } } });
       await claude.run({ instruction: "x", context: {}, tools: [] });
 
@@ -169,7 +169,7 @@ describe("MockClaude", () => {
         ],
       });
 
-      expect(chosen).toBe("x");
+      expect(chosen).toBeNull();
     });
 
     it("ignores invalid scripted routes", async () => {
@@ -185,7 +185,7 @@ describe("MockClaude", () => {
         choices: [{ id: "valid", description: "Valid" }],
       });
 
-      expect(chosen).toBe("valid"); // falls back to first choice
+      expect(chosen).toBeNull(); // invalid scripted route fails closed
     });
   });
 
@@ -285,5 +285,20 @@ describe("createFileSkill", () => {
     expect(skill.tools.map((t) => t.name)).toContain("fs_write_json");
     expect(skill.tools.map((t) => t.name)).toContain("fs_write_markdown");
     expect(skill.tools.map((t) => t.name)).toContain("fs_list_dir");
+  });
+});
+
+// #330: MockClaude is now an alias of MockHarness.
+describe("MockHarness", () => {
+  it("MockClaude is the same class", async () => {
+    const { MockHarness, MockClaude: Alias } = await import("../testing.js");
+    expect(Alias).toBe(MockHarness);
+  });
+
+  it("run() tags the result with the mock harness and an empty degraded list", async () => {
+    const { MockHarness } = await import("../testing.js");
+    const h = new MockHarness({ responses: { a: { data: { ok: true } } } });
+    const r = await h.run({ instruction: "a", context: {}, tools: [] });
+    expect(r).toMatchObject({ status: "success", data: { ok: true }, degraded: [], harness: { id: "mock" } });
   });
 });

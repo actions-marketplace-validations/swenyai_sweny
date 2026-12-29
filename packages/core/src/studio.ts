@@ -74,7 +74,7 @@ export interface FlowEdge {
   /** Array index of this edge in workflow.edges — used for stable lookups. */
   edgeIndex: number;
   data: {
-    when?: string;
+    when?: Edge["when"];
     max_iterations?: number;
     isConditional: boolean;
   };
@@ -171,7 +171,8 @@ export function applyExecutionEvent(event: ExecutionEvent, nodeDataMap: Map<stri
       break;
     }
 
-    case "node:exit": {
+    case "node:exit":
+    case "node:amended": {
       const data = nodeDataMap.get(event.node);
       if (data) {
         // NodeResult.status is already one of "success" | "failed" | "skipped";

@@ -11,12 +11,12 @@ SWEny ships three GitHub Actions. Pick the one that matches your use case:
 | [`swenyai/e2e@v1`](https://github.com/swenyai/e2e) | Agentic E2E browser tests — AI drives a real browser, uploads screenshots | [swenyai/e2e](https://github.com/swenyai/e2e) |
 | [`swenyai/sweny@v5`](https://github.com/swenyai/sweny) | Generic runner — execute any SWEny workflow YAML | this repo |
 
-The **triage** and **e2e** actions are preset wrappers that auto-wire credentials, install dependencies, and expose a focused input surface. The **generic runner** takes any workflow YAML you build with `sweny workflow create`.
+The **triage** and **e2e** actions are preset wrappers that auto-wire credentials, install dependencies, and expose a focused input surface. The **generic runner** takes any workflow YAML you build with `sweny new`.
 
 ## Prerequisites
 
 - A GitHub repository
-- SWEny uses [Claude](https://claude.ai/) as its AI engine — you'll need an [Anthropic API key](https://console.anthropic.com/) or a Claude OAuth token
+- SWEny runs nodes on Claude Code by default (see [Agents and policies](/getting-started/agents-and-policies/)). For Claude Code you'll need an [Anthropic API key](https://console.anthropic.com/) or a Claude OAuth token
 - For triage: an observability platform (Datadog, Sentry, CloudWatch, or [17 others](/action/inputs/#observability))
 
 ## Triage setup
@@ -40,6 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - uses: swenyai/triage@v1
@@ -55,7 +56,7 @@ Three secrets and you are running. SWEny uses **GitHub Issues** by default -- no
 
 ## Custom workflow setup
 
-Run any workflow YAML built with `sweny workflow create`:
+Run any workflow YAML built with `sweny new`:
 
 ```yaml
 name: Weekly Competitive Scan
@@ -69,6 +70,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: swenyai/sweny@v5
         with:
@@ -103,6 +106,8 @@ permissions:
 ```
 
 For read-only analysis (dry run), `contents: read` and `issues: write` are sufficient.
+
+Check out with `persist-credentials: false`, as every example here does. Otherwise `actions/checkout` leaves the job token on disk where the agents can read it. SWEny pushes the PR branch itself with `GITHUB_TOKEN`, so `contents: write` is still what lets the PR ship. See [the checkout's persisted token](/advanced/agent-sandbox/#the-checkouts-persisted-token).
 
 ## First run
 
@@ -154,7 +159,6 @@ Set `issue-tracker-provider` and add the relevant credentials:
           dd-app-key: ${{ secrets.DD_APP_KEY }}
           issue-tracker-provider: linear
           linear-api-key: ${{ secrets.LINEAR_API_KEY }}
-          linear-team-id: ${{ vars.LINEAR_TEAM_ID }}
 ```
 
 For Jira:

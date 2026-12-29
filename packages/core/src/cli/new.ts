@@ -15,12 +15,13 @@ import chalk from "chalk";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { WORKFLOW_TEMPLATES, type WorkflowTemplate } from "./templates.js";
 import { buildWorkflow, refineWorkflow } from "../workflow-builder.js";
-import { ClaudeClient } from "../claude.js";
+import { createHarness } from "../harness/index.js";
 import { consoleLogger, type Skill } from "../types.js";
 import { configuredSkills } from "../skills/custom-loader.js";
 import { builtinSkills } from "../skills/index.js";
 import { DagRenderer } from "./renderer.js";
 import { runE2eInit } from "./e2e.js";
+import { SCHEDULING_DOCS_URL } from "./first-success.js";
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -29,6 +30,8 @@ export interface Credential {
   hint?: string;
   url?: string;
   default?: string;
+  /** Written commented-out in .env (not needed in every setup). */
+  optional?: boolean;
 }
 
 export interface InitSelections {
@@ -63,7 +66,6 @@ export const SKILL_EXTRAS: Record<string, { url?: string; hint?: string; default
   BETTERSTACK_API_TOKEN: { url: "https://betterstack.com/docs/logs/api" },
   NR_API_KEY: { url: "https://one.newrelic.com/api-keys" },
   LINEAR_API_KEY: { url: "https://linear.app/settings/api" },
-  LINEAR_TEAM_ID: { hint: "Settings > Teams > copy ID from URL" },
   JIRA_BASE_URL: { hint: "e.g. https://your-org.atlassian.net" },
   JIRA_EMAIL: { hint: "your Atlassian account email" },
   JIRA_API_TOKEN: { url: "https://id.atlassian.com/manage-profile/security/api-tokens" },
@@ -103,10 +105,8 @@ export const SKILL_CREDENTIALS: Record<string, Credential[]> = {
   ],
   betterstack: [{ key: "BETTERSTACK_API_TOKEN", url: "https://betterstack.com/docs/logs/api" }],
   newrelic: [{ key: "NR_API_KEY", url: "https://one.newrelic.com/api-keys" }],
-  linear: [
-    { key: "LINEAR_API_KEY", url: "https://linear.app/settings/api" },
-    { key: "LINEAR_TEAM_ID", hint: "Settings > Teams > copy ID from URL" },
-  ],
+  // No LINEAR_TEAM_ID: only `sweny setup linear` reads it, and it takes --team-id (#532).
+  linear: [{ key: "LINEAR_API_KEY", url: "https://linear.app/settings/api" }],
   jira: [
     { key: "JIRA_BASE_URL", hint: "e.g. https://your-org.atlassian.net" },
     { key: "JIRA_EMAIL", hint: "your Atlassian account email" },
@@ -368,7 +368,7 @@ export function inferObservability(skills: string[]): string | null {
 export function buildSwenyYml(sourceControl: string, observability: string | null, issueTracker: string): string {
   const lines: string[] = [];
 
-  lines.push("# .sweny.yml — SWEny project configuration");
+  lines.push("# .sweny.yml - SWEny project configuration");
   lines.push("# Secrets (API keys, tokens) go in .env (gitignored).");
   lines.push("# Docs: https://docs.sweny.ai/cli");
   lines.push("");
@@ -391,7 +391,7 @@ export function buildSwenyYml(sourceControl: string, observability: string | nul
 export function buildEnvTemplate(credentials: Credential[]): string {
   const lines: string[] = [];
 
-  lines.push("# .env — SWEny credentials (DO NOT COMMIT)");
+  lines.push("# .env - SWEny credentials (DO NOT COMMIT)");
   lines.push("# Fill in each value, then run: sweny check");
   lines.push("");
 
@@ -402,10 +402,11 @@ export function buildEnvTemplate(credentials: Credential[]): string {
     if (cred.hint) {
       lines.push(`# ${cred.hint}`);
     }
+    const prefix = cred.optional ? "# " : "";
     if (cred.default !== undefined) {
-      lines.push(`${cred.key}=${cred.default}`);
+      lines.push(`${prefix}${cred.key}=${cred.default}`);
     } else {
-      lines.push(`${cred.key}=`);
+      lines.push(`${prefix}${cred.key}=`);
     }
     lines.push("");
   }
@@ -434,6 +435,9 @@ export function buildActionWorkflow(credentials: Credential[], cronExpression: s
   lines.push("    runs-on: ubuntu-latest");
   lines.push("    steps:");
   lines.push("      - uses: actions/checkout@v4");
+  // #473: no token on disk for the agents to read; sweny pushes the PR branch itself.
+  lines.push("        with:");
+  lines.push("          persist-credentials: false");
   lines.push("      - uses: swenyai/sweny@v5");
   lines.push("        with:");
   lines.push("          workflow: triage");
@@ -486,6 +490,27 @@ export function appendMissingEnvKeys(cwd: string, credentials: Credential[]): nu
 }
 
 /** Write workflow YAML into .sweny/workflows/<id>.yml. Returns info about what happened. */
+/** Where a pack's GitHub Actions trigger is written: `.github/workflows/sweny-<pack>.yml`. */
+export function packTriggerPath(id: string): string {
+  return path.join(".github", "workflows", `sweny-${id}.yml`);
+}
+
+/**
+ * Write a pack's Actions trigger (#474). Never overwrites: an existing file is
+ * left exactly as it is. Returns `skipped` for a template that is not a pack.
+ */
+export function writePackTrigger(
+  cwd: string,
+  template: WorkflowTemplate,
+): { written: boolean; exists?: boolean; skipped?: boolean; path: string } {
+  const target = path.join(cwd, packTriggerPath(template.id));
+  if (!template.pack) return { written: false, skipped: true, path: target };
+  if (fs.existsSync(target)) return { written: false, exists: true, path: target };
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, template.pack.trigger, "utf-8");
+  return { written: true, path: target };
+}
+
 export function writeWorkflowFile(
   cwd: string,
   id: string,
@@ -503,6 +528,61 @@ export function writeWorkflowFile(
   return { written: true, path: target };
 }
 
+/**
+ * Make sure `line` is in `.gitignore`: create the file if missing, append the
+ * line if absent. Returns what happened.
+ */
+function ensureGitignoreLine(cwd: string, line: string): "created" | "appended" | "present" {
+  const gitignorePath = path.join(cwd, ".gitignore");
+  if (!fs.existsSync(gitignorePath)) {
+    fs.writeFileSync(gitignorePath, `${line}\n`, "utf-8");
+    return "created";
+  }
+  const content = fs.readFileSync(gitignorePath, "utf-8");
+  if (content.split(/\r?\n/).some((l) => l.trim() === line)) return "present";
+  const sep = content.length === 0 || content.endsWith("\n") ? "" : "\n";
+  fs.appendFileSync(gitignorePath, `${sep}${line}\n`, "utf-8");
+  return "appended";
+}
+
+/** Make sure `.env` is gitignored. */
+export function ensureGitignoreEnv(cwd: string): "created" | "appended" | "present" {
+  return ensureGitignoreLine(cwd, ".env");
+}
+
+/** Make sure local run history (`.sweny/runs/`) is gitignored. */
+export function ensureGitignoreRuns(cwd: string): "created" | "appended" | "present" {
+  return ensureGitignoreLine(cwd, ".sweny/runs/");
+}
+
+/** The command to show in next steps: `npx` users have no `sweny` on PATH. */
+function cliCommand(): string {
+  return process.env.npm_command === "exec" ? "npx @sweny-ai/core" : "sweny";
+}
+
+/** Usage printed (exit 2) when `sweny new` has no terminal and no --yes. */
+export function nonInteractiveUsage(): string {
+  return [
+    "sweny new needs a terminal to ask questions. Non-interactive form:",
+    "",
+    "  sweny new --template <id> --yes",
+    "",
+    `Templates: ${WORKFLOW_TEMPLATES.map((t) => t.id).join(", ")}`,
+    `Zero-credential starter: sweny new --template ${WORKFLOW_TEMPLATES[0].id} --yes`,
+  ].join("\n");
+}
+
+/** Credentials to list for a workflow: a no-skill starter only needs Claude auth, which a Claude Code login covers. */
+function credentialsForWorkflow(skillIds: string[], allSkills: Skill[]): Credential[] {
+  const creds = collectCredentialsForSkills(skillIds, allSkills);
+  if (skillIds.length > 0) return creds;
+  return creds.map((c) =>
+    c.key === "ANTHROPIC_API_KEY"
+      ? { ...c, optional: true, hint: "Not needed if you are logged in to Claude Code (run `claude` once)" }
+      : c,
+  );
+}
+
 // ── Interactive wizard ────────────────────────────────────────────────
 
 function cancel(): never {
@@ -516,7 +596,7 @@ function cancel(): never {
  * Flow:
  * 1. Detect git remote (used to infer source-control provider)
  * 2. Pick one of five branches:
- *    - `__marketplace` → browse published workflows at swenyai/workflows, then delegate to `installMarketplaceWorkflow`
+ *    - `__marketplace` → browse published workflows at swenyai/marketplace, then delegate to `installMarketplaceWorkflow`
  *    - A built-in `WORKFLOW_TEMPLATES` entry → write that workflow file
  *    - `__custom` → LLM generates a workflow from a user description
  *    - `__e2e` → delegate to the e2e browser-testing wizard in `./e2e.ts`
@@ -530,8 +610,37 @@ function cancel(): never {
  *
  * Safe to re-run in an existing project to add additional workflows.
  */
-export async function runNew(options?: { marketplaceId?: string; skipIntro?: boolean }): Promise<void> {
+export async function runNew(options?: {
+  marketplaceId?: string;
+  skipIntro?: boolean;
+  /** Built-in template id: skip the picker. */
+  template?: string;
+  /** Skip every confirmation prompt (never overwrites existing files). */
+  yes?: boolean;
+  /** `false` (`--no-ci`) skips writing a pack's GitHub Actions trigger file. */
+  ci?: boolean;
+  /** Internal: the id came from the marketplace picker, skip the built-in shortcut. */
+  forceMarketplace?: boolean;
+}): Promise<void> {
   const cwd = process.cwd();
+
+  // `sweny new <id>`: a built-in template id wins over a marketplace lookup,
+  // so it works with no network. Only other ids go to the marketplace.
+  if (options?.marketplaceId && options.marketplaceId !== "e2e" && !options.forceMarketplace) {
+    if (WORKFLOW_TEMPLATES.some((t) => t.id === options.marketplaceId)) {
+      return runNew({
+        template: options.marketplaceId,
+        skipIntro: options.skipIntro,
+        yes: options.yes,
+        ci: options.ci,
+      });
+    }
+  }
+
+  if (options?.template && !WORKFLOW_TEMPLATES.some((t) => t.id === options.template)) {
+    p.log.error(`Unknown template "${options.template}". Available: ${WORKFLOW_TEMPLATES.map((t) => t.id).join(", ")}`);
+    process.exit(1);
+  }
 
   // ── E2E shortcut: `sweny new e2e` jumps straight into the e2e wizard ──
   // `new` is the single entry for all workflow creation; this is a named
@@ -546,7 +655,7 @@ export async function runNew(options?: { marketplaceId?: string; skipIntro?: boo
     const { installMarketplaceWorkflow } = await import("./marketplace.js");
     const allSkills = configuredSkills(process.env, cwd);
     const hasAgent = !!process.env.ANTHROPIC_API_KEY;
-    const claude = hasAgent ? new ClaudeClient({ maxTurns: 3, cwd, logger: consoleLogger }) : null;
+    const claude = hasAgent ? createHarness("claude-code", { maxTurns: 3, cwd, logger: consoleLogger }) : null;
 
     if (!options.skipIntro) p.intro(`Installing ${options.marketplaceId} from marketplace`);
 
@@ -559,6 +668,10 @@ export async function runNew(options?: { marketplaceId?: string; skipIntro?: boo
     // Check for existing workflow file and prompt before fetching.
     const existingWorkflowPath = path.join(cwd, ".sweny", "workflows", `${options.marketplaceId}.yml`);
     let overwrite = false;
+    if (fs.existsSync(existingWorkflowPath) && options.yes) {
+      p.log.info(`Workflow already exists at ${path.relative(cwd, existingWorkflowPath)}. Not overwritten.`);
+      return;
+    }
     if (fs.existsSync(existingWorkflowPath)) {
       const confirmed = await p.confirm({
         message: `.sweny/workflows/${options.marketplaceId}.yml already exists. Overwrite?`,
@@ -583,7 +696,10 @@ export async function runNew(options?: { marketplaceId?: string; skipIntro?: boo
         overwrite,
       });
     } catch (err) {
-      p.log.error(err instanceof Error ? err.message : String(err));
+      const reason = err instanceof Error ? err.message : String(err);
+      p.log.error(
+        `${reason}\nNot a built-in template either. Built-in templates (work offline): ${WORKFLOW_TEMPLATES.map((t) => t.id).join(", ")}`,
+      );
       process.exit(1);
     }
 
@@ -619,44 +735,52 @@ export async function runNew(options?: { marketplaceId?: string; skipIntro?: boo
   }
 
   // ── Step 1: Pick a workflow ─────────────────────────────────────────
-  const templateChoice = await p.select({
-    message: "What do you want to do?",
-    options: [
-      {
-        value: "__marketplace",
-        label: "Browse marketplace",
-        hint: "install a published workflow from swenyai/workflows",
-      },
-      ...WORKFLOW_TEMPLATES.map((t) => ({
-        value: t.id,
-        label: t.name,
-        hint: t.description,
-      })),
-      { value: "__e2e", label: "End-to-end browser testing", hint: "Automated browser tests for your app" },
-      { value: "__custom", label: "Describe your own", hint: "AI-generated from your description" },
-      { value: "__blank", label: "Start blank", hint: "just set up config, I'll create workflows later" },
-    ],
-  });
-  if (p.isCancel(templateChoice)) cancel();
-
-  // ── Marketplace short-circuit: fetch index, pick, delegate ──────────
-  if (templateChoice === "__marketplace") {
-    const { fetchMarketplaceIndex } = await import("./marketplace.js");
-    const spinner = p.spinner();
-    spinner.start("Fetching marketplace index…");
-    let entries;
+  // Marketplace is offered only when its index is reachable. Offline or a
+  // missing index must never leave the default option broken.
+  let marketplaceEntries: Awaited<ReturnType<typeof import("./marketplace.js").fetchMarketplaceIndex>> | null = null;
+  let templateChoice: string | symbol;
+  if (options?.template) {
+    templateChoice = options.template;
+  } else {
     try {
-      entries = await fetchMarketplaceIndex();
-      spinner.stop(`Found ${entries.length} workflow(s)`);
-    } catch (err) {
-      spinner.stop("Failed");
-      p.log.error(err instanceof Error ? err.message : String(err));
-      process.exit(1);
+      const { fetchMarketplaceIndex } = await import("./marketplace.js");
+      const entries = await fetchMarketplaceIndex({ timeoutMs: 3000 });
+      if (Array.isArray(entries) && entries.length > 0) marketplaceEntries = entries;
+    } catch {
+      // No reachable index: built-in templates only, and nothing about a marketplace is shown.
     }
 
+    templateChoice = await p.select({
+      message: "What do you want to do?",
+      initialValue: WORKFLOW_TEMPLATES[0].id,
+      options: [
+        ...WORKFLOW_TEMPLATES.map((t) => ({
+          value: t.id,
+          label: t.name,
+          hint: t.description,
+        })),
+        ...(marketplaceEntries
+          ? [
+              {
+                value: "__marketplace",
+                label: "Browse marketplace",
+                hint: "install a published workflow from swenyai/marketplace",
+              },
+            ]
+          : []),
+        { value: "__e2e", label: "End-to-end browser testing", hint: "Automated browser tests for your app" },
+        { value: "__custom", label: "Describe your own", hint: "AI-generated from your description" },
+        { value: "__blank", label: "Start blank", hint: "just set up config, I'll create workflows later" },
+      ],
+    });
+  }
+  if (p.isCancel(templateChoice)) cancel();
+
+  // ── Marketplace short-circuit: pick from the fetched index, delegate ──
+  if (templateChoice === "__marketplace" && marketplaceEntries) {
     const pick = await p.select({
       message: "Which workflow?",
-      options: entries.map((e) => ({
+      options: marketplaceEntries.map((e) => ({
         value: e.id,
         label: e.name,
         hint: e.description,
@@ -666,7 +790,7 @@ export async function runNew(options?: { marketplaceId?: string; skipIntro?: boo
 
     // Delegate to the marketplace install path
     // Wizard already showed its intro — skip the fast-path intro to avoid doubling.
-    return runNew({ marketplaceId: pick as string, skipIntro: true });
+    return runNew({ marketplaceId: pick as string, skipIntro: true, forceMarketplace: true });
   }
 
   // ── E2E short-circuit: delegate to the e2e wizard ────────────────────
@@ -695,12 +819,14 @@ export async function runNew(options?: { marketplaceId?: string; skipIntro?: boo
   const observability = inferObservability(workflowSkills);
 
   // Collect credentials for the workflow's skills (+ always ANTHROPIC_API_KEY)
-  const credentials = collectCredentialsForSkills(workflowSkills, allSkills);
+  const credentials = credentialsForWorkflow(workflowSkills, allSkills);
 
   // ── Step 3: Summary + confirm ───────────────────────────────────────
   const files: string[] = [];
   if (!hasExistingConfig) files.push(".sweny.yml", ".env");
   if (template) files.push(`.sweny/workflows/${template.id}.yml`);
+  const writeTrigger = !!template?.pack && options?.ci !== false;
+  if (template && writeTrigger) files.push(packTriggerPath(template.id));
 
   const inferred: string[] = [
     `  Source control:  ${sourceControl}${gitInfo ? " (detected)" : ""}`,
@@ -720,25 +846,31 @@ export async function runNew(options?: { marketplaceId?: string; skipIntro?: boo
     summaryLines.push("");
   }
   if (hasExistingConfig) {
-    summaryLines.push(chalk.dim("(.sweny.yml already exists — keeping your existing config)"));
+    summaryLines.push(chalk.dim("(.sweny.yml already exists - keeping your existing config)"));
     summaryLines.push("");
   }
   summaryLines.push(chalk.bold(hasExistingConfig ? "Workflow uses:" : "Inferred from workflow:"));
   summaryLines.push(...inferred);
   summaryLines.push("");
-  summaryLines.push(chalk.bold(`Credentials needed: ${credentials.length}`));
-  summaryLines.push(...credentials.map((c) => `  ${chalk.dim(c.key)}`));
+  summaryLines.push(chalk.bold(`Credentials: ${credentials.filter((c) => !c.optional).length} required`));
+  summaryLines.push(
+    ...credentials.map(
+      (c) => `  ${chalk.dim(c.key)}${c.optional ? chalk.dim(" (optional with a Claude Code login)") : ""}`,
+    ),
+  );
 
   p.log.message(summaryLines.join("\n"));
 
-  const confirmed = await p.confirm({
-    message: hasExistingConfig ? "Add this workflow?" : "Create these files?",
-    initialValue: true,
-  });
-  if (p.isCancel(confirmed)) cancel();
-  if (!confirmed) {
-    p.cancel("Setup cancelled.");
-    process.exit(0);
+  if (!options?.yes) {
+    const confirmed = await p.confirm({
+      message: hasExistingConfig ? "Add this workflow?" : "Create these files?",
+      initialValue: true,
+    });
+    if (p.isCancel(confirmed)) cancel();
+    if (!confirmed) {
+      p.cancel("Setup cancelled.");
+      process.exit(0);
+    }
   }
 
   // ── Step 4: Write files ─────────────────────────────────────────────
@@ -747,7 +879,7 @@ export async function runNew(options?: { marketplaceId?: string; skipIntro?: boo
   if (writeSwenyYmlIfMissing(cwd, sourceControl, observability, issueTracker)) {
     p.log.success("Created .sweny.yml");
   } else {
-    p.log.info(".sweny.yml already exists — keeping existing config");
+    p.log.info(".sweny.yml already exists - keeping existing config");
   }
 
   // 2. Append missing .env keys
@@ -759,12 +891,26 @@ export async function runNew(options?: { marketplaceId?: string; skipIntro?: boo
   } else if (addedCount > 0) {
     p.log.success(`Appended ${addedCount} new key(s) to .env`);
   } else {
-    p.log.info(".env already contains all required keys — skipped");
+    p.log.info(".env already contains all required keys - skipped");
   }
+
+  // The pack's Actions trigger (#474): never overwritten, skipped with --no-ci.
+  const installTrigger = () => {
+    if (!template || !writeTrigger) return;
+    const r = writePackTrigger(cwd, template);
+    if (r.written) p.log.success(`Created ${packTriggerPath(template.id)}`);
+    else if (r.exists) p.log.info(`${packTriggerPath(template.id)} already exists, not overwritten`);
+  };
 
   // 3. Workflow template
   if (template) {
     const firstAttempt = writeWorkflowFile(cwd, template.id, template.yaml, { overwrite: false });
+    if (firstAttempt.exists && options?.yes) {
+      p.log.info(`.sweny/workflows/${template.id}.yml already exists, not overwritten`);
+      installTrigger();
+      p.outro("Done.");
+      return;
+    }
     if (firstAttempt.exists) {
       const overwrite = await p.confirm({
         message: `.sweny/workflows/${template.id}.yml already exists. Overwrite?`,
@@ -772,52 +918,76 @@ export async function runNew(options?: { marketplaceId?: string; skipIntro?: boo
       });
       if (p.isCancel(overwrite)) cancel();
       if (!overwrite) {
-        p.log.info("Workflow file preserved — no changes");
+        p.log.info("Workflow file preserved - no changes");
         p.outro("Done.");
         return;
       }
       writeWorkflowFile(cwd, template.id, template.yaml, { overwrite: true });
     }
     p.log.success(`Created .sweny/workflows/${template.id}.yml`);
+    installTrigger();
   }
 
-  // 4. .gitignore check
-  const gitignorePath = path.join(cwd, ".gitignore");
-  if (fs.existsSync(gitignorePath)) {
-    const gitignore = fs.readFileSync(gitignorePath, "utf-8");
-    const envIgnored = gitignore.split("\n").some((line) => line.trim() === ".env");
-    if (!envIgnored) {
-      p.log.warn(chalk.yellow(".env is not in .gitignore — add it to avoid committing secrets"));
-    }
-  } else {
-    p.log.warn(chalk.yellow("No .gitignore found — make sure .env is not committed"));
-  }
+  // 4. Keep .env out of version control
+  const ignoreResult = ensureGitignoreEnv(cwd);
+  if (ignoreResult === "created") p.log.success("Created .gitignore with .env");
+  else if (ignoreResult === "appended") p.log.success("Added .env to .gitignore");
+  ensureGitignoreRuns(cwd);
 
   // 5. Next steps
-  const credUrls = credentials.filter((c) => c.url).map((c) => `  ${c.key}: ${c.url}`);
+  const requiredCreds = credentials.filter((c) => !c.optional);
+  const credUrls = requiredCreds.filter((c) => c.url).map((c) => `  ${c.key}: ${c.url}`);
   const steps: string[] = [];
   let stepNum = 1;
+  const cli = cliCommand();
 
-  if (addedNewKeys) {
+  if (addedNewKeys && requiredCreds.length > 0) {
     steps.push(
       `${stepNum++}. Fill in your API keys in .env:`,
       ...credUrls,
       "",
       `${stepNum++}. Verify connectivity:`,
-      "   sweny check",
+      `   ${cli} check`,
       "",
     );
   }
 
   if (template) {
-    steps.push(`${stepNum++}. Run your workflow:`, `   sweny workflow run .sweny/workflows/${template.id}.yml`);
+    steps.push(`${stepNum++}. Run your workflow:`, `   ${cli} workflow run .sweny/workflows/${template.id}.yml`);
+    if (template.pack && writeTrigger) {
+      steps.push(
+        "",
+        `${stepNum++}. Run it automatically: add the CLAUDE_CODE_OAUTH_TOKEN repo secret, then commit`,
+        `   .sweny/workflows/${template.id}.yml and ${packTriggerPath(template.id)}`,
+        `   https://docs.sweny.ai/workflows/packs/#${template.id}`,
+      );
+    } else if (template.pack) {
+      steps.push(
+        "",
+        `${stepNum++}. Run it automatically (GitHub Actions trigger and permissions):`,
+        `   https://docs.sweny.ai/workflows/packs/#${template.id}`,
+      );
+    }
   } else {
-    steps.push(`${stepNum++}. Create your first workflow:`, "   sweny new");
+    steps.push(`${stepNum++}. Create your first workflow:`, `   ${cli} new`);
   }
 
   p.note(steps.join("\n"), "Next steps");
 
-  p.outro(hasExistingConfig ? "Workflow added!" : "You're all set!");
+  p.outro(outroMessage(hasExistingConfig, Boolean(template) && !template?.pack));
+}
+
+export { SCHEDULING_DOCS_URL };
+
+/**
+ * The closing line (#534). A pack already shows its own trigger step, so it
+ * closes as before. Any other workflow that was written (a starter or a
+ * described one) says how to schedule THIS workflow; it never names another
+ * pack, because no template metadata says which pack would suit it.
+ */
+export function outroMessage(hasExistingConfig: boolean, offerSchedule: boolean): string {
+  const done = hasExistingConfig ? "Workflow added!" : "You're all set!";
+  return offerSchedule ? `${done} Run it on a schedule: ${SCHEDULING_DOCS_URL}` : done;
 }
 
 // ── Custom workflow branch ────────────────────────────────────────────
@@ -840,7 +1010,7 @@ async function runCustomWorkflowBuilder(skills: Skill[]): Promise<WorkflowTempla
     },
   });
   if (p.isCancel(description)) return null;
-  const claude = new ClaudeClient({
+  const claude = createHarness("claude-code", {
     maxTurns: 3,
     cwd: process.cwd(),
     logger: consoleLogger,
@@ -868,8 +1038,8 @@ async function runCustomWorkflowBuilder(skills: Skill[]): Promise<WorkflowTempla
     const action = await p.select({
       message: "Looks good?",
       options: [
-        { value: "accept", label: "Yes — use this workflow" },
-        { value: "refine", label: "Refine — describe what to change" },
+        { value: "accept", label: "Yes - use this workflow" },
+        { value: "refine", label: "Refine - describe what to change" },
         { value: "cancel", label: "Cancel" },
       ],
     });

@@ -7,7 +7,7 @@ Studio is the visual workflow editor and real-time execution monitor for SWEny. 
 
 Studio is available in three forms:
 
-- **Standalone app** -- run `npm run dev:studio` to launch the full editor locally
+- **Standalone app** -- from a repo checkout, run `npm run dev -w @sweny-ai/studio` to launch the full editor locally
 - **Embeddable viewer** -- `@sweny-ai/studio/viewer` exports a read-only `WorkflowViewer` React component for dashboards and docs
 - **Embeddable editor** -- `@sweny-ai/studio/editor` exports the full editor store (`useEditorStore`) for building custom tooling
 
@@ -47,14 +47,14 @@ Terminal nodes (no outgoing edges) display with a dashed border. Unreachable nod
 
 ## Edge conditions
 
-Edges can be unconditional (always taken) or conditional (Claude evaluates a natural-language `when` clause at runtime). When a node has multiple outbound edges:
+Edges can be unconditional (always taken) or conditional (the coding agent evaluates a natural-language `when` clause at runtime). When a node has multiple outbound edges:
 
-1. Claude evaluates all `when` conditions against the node's output
+1. The agent evaluates all `when` conditions against the node's output
 2. The best matching conditional edge is taken
 3. If no conditional edge matches, an unconditional edge is taken as fallback
 4. If nothing matches, the workflow terminates at that node
 
-Conditional edges render in indigo with a label pill showing the condition text. Unconditional edges render in a muted blue.
+Conditional edges render in blue with a label pill showing the condition text. Unconditional edges render in a muted blue.
 
 ## Import and export
 

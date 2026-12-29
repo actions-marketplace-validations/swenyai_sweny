@@ -1,20 +1,18 @@
 /**
  * Test Helpers
  *
- * MockClaude for running workflows without an API key.
+ * MockHarness for running workflows without an API key.
  * File-based skill for local testing.
  *
  * @example
  * ```ts
- * import { MockClaude, fileSkill } from '@sweny-ai/core/testing'
+ * import { MockHarness } from '@sweny-ai/core/testing'
  *
- * const claude = new MockClaude({
- *   gather: {
- *     toolCalls: [{ tool: 'fs_read_json', input: { path: 'logs.json' } }],
- *     data: { logs: [...] },
- *   },
- *   investigate: {
- *     data: { root_cause: 'NPE in handler', severity: 'high' },
+ * const harness = new MockHarness({
+ *   strict: true,
+ *   responses: {
+ *     gather: { data: { logs: [] } },
+ *     investigate: { data: { root_cause: 'NPE in handler', severity: 'high' } },
  *   },
  * })
  * ```
@@ -22,8 +20,24 @@
 
 import type { Claude, NodeResult, ToolCall, Tool, ToolContext, JSONSchema, Workflow } from "./types.js";
 import { consoleLogger } from "./types.js";
+import type { AgentHarness, HarnessCapabilities, HarnessRunResult } from "./harness/types.js";
 
-// ─── Mock Claude ─────────────────────────────────────────────────
+// ─── Mock harness ────────────────────────────────────────────────
+
+const MOCK_CAPABILITIES: HarnessCapabilities = {
+  structuredOutput: "prompt",
+  toolTrace: "skill-only",
+  builtinDeny: "none",
+  mcp: { inject: false, exclusive: "none" },
+  sandbox: { fs: false, network: false },
+  readOnly: "none",
+  turnLimit: "none",
+  usage: { tokens: false, costUsd: false, live: false },
+  cancel: "signal",
+  resume: false,
+  // No agent, no built-ins: nothing outside a node's policy can reach it (#608).
+  builtinAllow: "native",
+};
 
 export interface MockNodeResponse {
   /** Tool calls to execute (optional — handlers will be called) */
@@ -34,12 +48,14 @@ export interface MockNodeResponse {
   status?: "success" | "skipped" | "failed";
 }
 
-export interface MockClaudeOptions {
+export interface MockHarnessOptions {
+  /** Refuse incomplete or ambiguous fixtures. Does not isolate supplied tool handlers. */
+  strict?: boolean;
   /** Node ID → scripted response */
   responses: Record<string, MockNodeResponse>;
   /** Route decisions: "fromNode" → chosen target node ID */
   routes?: Record<string, string>;
-  /** Workflow definition — enables instruction-based node matching (required for branching workflows) */
+  /** Enables instruction matching for manual calls without nodeId; execute() supplies node IDs. */
   workflow?: Workflow;
   /** Scripted handler for `ask()` calls. */
   ask?: (instruction: string, context: Record<string, unknown>) => string;
@@ -50,16 +66,21 @@ export interface MockClaudeOptions {
  *
  * For each node, it executes scripted tool calls and returns
  * scripted results. For routing decisions, it follows the
- * routes map or defaults to the first choice.
+ * routes map. With no scripted route (or an invalid one) it returns
+ * `null`, mirroring the real client failing closed on a route-eval failure.
  */
-export class MockClaude implements Claude {
+export class MockHarness implements Claude, AgentHarness {
+  readonly id = "mock" as const;
+  readonly capabilities = MOCK_CAPABILITIES;
   private callOrder: string[] = [];
   private responses: Record<string, MockNodeResponse>;
   private routes: Record<string, string>;
-  private instructionMap: Map<string, string>; // instruction text → node ID
+  private instructionMap: Map<string, string[]>; // instruction text → matching node IDs
+  private strict: boolean;
   private askFn?: (i: string, c: Record<string, unknown>) => string;
 
-  constructor(opts: MockClaudeOptions) {
+  constructor(opts: MockHarnessOptions) {
+    this.strict = opts.strict ?? false;
     this.responses = opts.responses;
     this.routes = opts.routes ?? {};
     this.askFn = opts.ask;
@@ -69,7 +90,9 @@ export class MockClaude implements Claude {
       for (const [id, node] of Object.entries(opts.workflow.nodes)) {
         // Source can be a string or an object — only index string instructions
         if (typeof node.instruction === "string") {
-          this.instructionMap.set(node.instruction, id);
+          const ids = this.instructionMap.get(node.instruction) ?? [];
+          ids.push(id);
+          this.instructionMap.set(node.instruction, ids);
         }
       }
     }
@@ -80,25 +103,57 @@ export class MockClaude implements Claude {
     return [...this.callOrder];
   }
 
+  async preflight(): Promise<{ ok: true; version: string }> {
+    return { ok: true, version: "mock" };
+  }
+
+  /** One scripted completion: the `ask` script, or the empty string. */
+  async complete(req: { prompt: string }): Promise<string | null> {
+    return this.ask({ instruction: req.prompt, context: {} });
+  }
+
   async run(opts: {
+    nodeId?: string;
+    instruction: string;
+    context: Record<string, unknown>;
+    tools: Tool[];
+    outputSchema?: JSONSchema;
+  }): Promise<HarnessRunResult> {
+    const result = await this.runScripted(opts);
+    return { ...result, harness: { id: "mock", version: "mock" }, degraded: [] };
+  }
+
+  private async runScripted(opts: {
+    nodeId?: string;
     instruction: string;
     context: Record<string, unknown>;
     tools: Tool[];
     outputSchema?: JSONSchema;
   }): Promise<NodeResult> {
-    // Identify which node this is by matching instruction text against responses
-    // The executor wraps tools with event tracking, so we can find the node
-    // by checking which response key's instruction appears
-    const nodeId = this.identifyNode(opts.instruction);
+    // Executor identity is authoritative. Text matching is for older manual callers.
+    const nodeId = opts.nodeId ?? this.identifyNode(opts.instruction);
+    if (nodeId === null) {
+      return this.fixtureFailure(
+        "ambiguous or unknown instruction; pass nodeId or provide a workflow with unique instructions",
+      );
+    }
     this.callOrder.push(nodeId);
 
-    const response = this.responses[nodeId];
+    const response = Object.hasOwn(this.responses, nodeId) ? this.responses[nodeId] : undefined;
     if (!response) {
+      if (this.strict) return this.fixtureFailure(`node "${nodeId}" has no scripted response`);
       return {
         status: "success",
         data: { summary: `Mock: no scripted response for "${nodeId}"` },
         toolCalls: [],
       };
+    }
+
+    // Check the entire script before executing any handler, so an incomplete
+    // fixture cannot perform an earlier write before discovering a missing tool.
+    if (this.strict) {
+      const missing = response.toolCalls?.find((tc) => !opts.tools.some((tool) => tool.name === tc.tool));
+      if (missing) return this.fixtureFailure(`node "${nodeId}" requests unavailable tool "${missing.tool}"`);
     }
 
     // Execute scripted tool calls
@@ -127,7 +182,7 @@ export class MockClaude implements Claude {
     question: string;
     context: Record<string, unknown>;
     choices: { id: string; description: string }[];
-  }): Promise<string> {
+  }): Promise<string | null> {
     // Check if we have a scripted route from the last executed node
     const lastNode = this.callOrder[this.callOrder.length - 1];
     if (lastNode && this.routes[lastNode]) {
@@ -138,8 +193,8 @@ export class MockClaude implements Claude {
       }
     }
 
-    // Default: first choice
-    return opts.choices[0].id;
+    // No scripted route: fail closed (same as ClaudeClient.evaluate).
+    return null;
   }
 
   async ask(opts: { instruction: string; context: Record<string, unknown> }): Promise<string> {
@@ -151,15 +206,27 @@ export class MockClaude implements Claude {
    * Identify which node is being executed.
    *
    * Strategy:
-   * 1. If a workflow was provided, match by instruction text (accurate for branching)
-   * 2. Otherwise, fall back to sequential key matching (works for linear DAGs)
+   * Manual calls without nodeId can match a unique workflow instruction.
+   * Legacy mode also permits heuristic/sequential matching for compatibility.
+   * Strict mode never guesses from response order or instruction substrings.
    */
-  private identifyNode(instruction: string): string {
+  private fixtureFailure(reason: string): NodeResult {
+    return {
+      status: "failed",
+      data: { error: `MockHarness fixture error: ${reason}`, refused: true },
+      toolCalls: [],
+    };
+  }
+
+  private identifyNode(instruction: string): string | null {
     // 1. Instruction-based matching (accurate for branching workflows)
     if (this.instructionMap.size > 0) {
-      const nodeId = this.instructionMap.get(instruction);
-      if (nodeId && nodeId in this.responses) return nodeId;
+      const matches = this.instructionMap.get(instruction);
+      if (this.strict) return matches?.length === 1 ? matches[0]! : null;
+      const nodeId = matches?.at(-1);
+      if (nodeId && Object.hasOwn(this.responses, nodeId)) return nodeId;
     }
+    if (this.strict) return null;
 
     // 2. Check if any response key appears literally in the instruction
     const keys = Object.keys(this.responses);
@@ -174,6 +241,13 @@ export class MockClaude implements Claude {
     return unused[0] ?? `unknown-${this.callOrder.length}`;
   }
 }
+
+/** @deprecated Use {@link MockHarnessOptions}. */
+export type MockClaudeOptions = MockHarnessOptions;
+/** @deprecated Use {@link MockHarness}. */
+export const MockClaude = MockHarness;
+/** @deprecated Use {@link MockHarness}. */
+export type MockClaude = MockHarness;
 
 // ─── File-based Skill ────────────────────────────────────────────
 //
@@ -215,6 +289,7 @@ export function createFileSkill(outputDir: string): Skill {
     tools: [
       {
         name: "fs_read_json",
+        access: "read",
         description: "Read and parse a JSON file",
         input_schema: {
           type: "object",
@@ -233,6 +308,7 @@ export function createFileSkill(outputDir: string): Skill {
       },
       {
         name: "fs_read_text",
+        access: "read",
         description: "Read a text file",
         input_schema: {
           type: "object",
@@ -250,6 +326,7 @@ export function createFileSkill(outputDir: string): Skill {
       },
       {
         name: "fs_write_json",
+        access: "write",
         description: "Write a JSON object to a file",
         input_schema: {
           type: "object",
@@ -270,6 +347,7 @@ export function createFileSkill(outputDir: string): Skill {
       },
       {
         name: "fs_write_markdown",
+        access: "write",
         description: "Write a markdown file (for issues, PRs, notifications)",
         input_schema: {
           type: "object",
@@ -290,6 +368,7 @@ export function createFileSkill(outputDir: string): Skill {
       },
       {
         name: "fs_list_dir",
+        access: "read",
         description: "List files in a directory",
         input_schema: {
           type: "object",

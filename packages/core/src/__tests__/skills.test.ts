@@ -161,6 +161,16 @@ describe("linear skill", () => {
     const body = JSON.parse(fetchMock.mock.calls[0][1].body);
     expect(body.variables.query).toBe("memory leak");
     expect(body.variables.first).toBe(5);
+    // Agent results carry no descriptions; only the journal's resume probe asks for them.
+    expect(body.query).not.toContain("description");
+  });
+
+  it("search_issues adds description only for the resume probe", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ data: { searchIssues: { nodes: [] } } }));
+    const tool = findTool(linear.tools, "linear_search_issues");
+    await tool.handler({ query: "sweny-output abc", limit: 5, withDescription: true }, ctx());
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).query).toContain("description");
+    expect(JSON.stringify(tool.input_schema)).not.toContain("withDescription");
   });
 
   it("update_issue sends correct mutation", async () => {
@@ -210,6 +220,26 @@ describe("slack skill", () => {
 
     expect(fetchMock.mock.calls[0][0]).toBe("https://slack.com/api/chat.postMessage");
     expect(result.ok).toBe(true);
+  });
+
+  it("refuses a requested channel when only a webhook is configured, sending nothing", async () => {
+    const tool = findTool(slack.tools, "slack_send_message");
+    const ctx = mockCtx({ SLACK_WEBHOOK_URL: "https://hooks.slack.com/test" });
+
+    await expect(tool.handler({ text: "Hello", channel: "#incidents" }, ctx)).rejects.toThrow(
+      /#incidents.*SLACK_BOT_TOKEN/s,
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("uses the bot token API for a requested channel even when a webhook is also configured", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ ok: true, ts: "123" }));
+    const tool = findTool(slack.tools, "slack_send_message");
+    const ctx = mockCtx({ SLACK_BOT_TOKEN: "xoxb-test", SLACK_WEBHOOK_URL: "https://hooks.slack.com/test" });
+
+    await tool.handler({ text: "Hello", channel: "#incidents" }, ctx);
+
+    expect(fetchMock.mock.calls[0][0]).toBe("https://slack.com/api/chat.postMessage");
   });
 
   it("throws when Slack API returns ok:false", async () => {

@@ -25,6 +25,19 @@ This context is available to the node's instruction execution and to [edge condi
 
 Context is **append-only**: each completed node adds its result to the context. If a node executes multiple times (via a [bounded cycle](/edges#bounded-cycles)), the context contains the **most recent** result for that node ID.
 
+### What a node receives
+
+The context above is what [`requires`](/nodes#requires) gates read, always in full. What the AI model sees at a node is a view of it, chosen by the workflow's `context_mode`:
+
+| `context_mode`      | Prior nodes included                                                                                                                                           | Each prior node's value                                                                                                                                                                                                        |
+| ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `bounded` (default) | Nodes this node can depend on: its graph ancestors via edges (itself too, on a cycle), nodes its `requires` paths name, and node IDs its instruction mentions. | For a node that succeeded and declares `output.properties`: only the declared fields, plus the executor's `error` / `fail_soft` markers. Free-text fields such as an adapter's `summary` are dropped. Otherwise the full data. |
+| `full`              | Every previously completed node.                                                                                                                               | The full result data.                                                                                                                                                                                                          |
+
+Every value keeps the runtime `evals` (and `safe_outputs` receipts) namespace. Prior results reach the model inside an untrusted-data fence in both modes.
+
+Why bounded is the default: in `full` mode node N re-sends the complete output of nodes 1 to N-1, prose included, so prompt size per run grows quadratically and one verbose node inflates every later prompt. Declaring an `output` schema is how a node says which of its fields matter downstream. Set `context_mode: full` on a workflow whose later nodes read prose a schema'd node does not declare.
+
 ## Node Execution Sequence
 
 For each node, a conforming executor MUST perform the following steps in order:
@@ -33,7 +46,7 @@ For each node, a conforming executor MUST perform the following steps in order:
 1. **Resolve skills** from the node's `skills` list (see [Skills](/skills)).
 2. **Collect tools** from resolved skills that have `tools`.
 3. **Collect MCP servers** from resolved skills that have `mcp`. Wire them for this node's execution session only (node-scoped, not global).
-4. **Build context** — the accumulated context object (input + all prior node results).
+4. **Build context**: the accumulated context object, viewed per [`context_mode`](#what-a-node-receives) for the model.
 5. **Build instruction** — the node's base instruction, augmented with input `rules` and `context` fields (see [Nodes — Input Augmentation](/nodes#input-augmentation)), then **skill instructions** from resolved skills that have `instruction`.
 6. **Invoke the AI model** with: instruction, context, tools (from step 2 + MCP tools from step 3), and output schema (if present). The model is resolved per [Model Selection](/nodes#model-selection) (`node.model` → `workflow.model` → executor default); when none is specified the executor uses its implementation-defined default.
 7. **Capture the result** as a `NodeResult`.
@@ -44,11 +57,12 @@ For each node, a conforming executor MUST perform the following steps in order:
 
 The result of executing a single node.
 
-| Field       | Type                                     | Description                                                                                                        |
-| ----------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `status`    | `"success"` \| `"skipped"` \| `"failed"` | Outcome of this node's execution.                                                                                  |
-| `data`      | Record&lt;string, unknown&gt;            | Output data. When the node has an `output` schema, this conforms to it. Available to downstream nodes via context. |
-| `toolCalls` | [ToolCall](#toolcall)[]                  | Record of tools invoked during execution.                                                                          |
+| Field           | Type                                     | Description                                                                                                        |
+| --------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `status`        | `"success"` \| `"skipped"` \| `"failed"` | Outcome of this node's execution.                                                                                  |
+| `data`          | Record&lt;string, unknown&gt;            | Output data. When the node has an `output` schema, this conforms to it. Available to downstream nodes via context. |
+| `toolCalls`     | [ToolCall](#toolcall)[]                  | Record of tools invoked during execution.                                                                          |
+| `skippedWrites` | string[]                                 | Dry run only. Names of the node's tools withheld as write or unclassified. Absent when nothing was withheld.       |
 
 ### ToolCall
 
@@ -60,31 +74,34 @@ The result of executing a single node.
 
 ## Dry-Run Semantics
 
-When the workflow input contains `dryRun: true`, a conforming executor MUST:
+A dry run never takes a write action. When the workflow input contains `dryRun: true`, a conforming executor MUST:
 
-1. Execute nodes normally through unconditional edges.
-2. **Stop** at the first node that has conditional outgoing edges (edges with `when` clauses).
-3. Return the execution result with all nodes completed up to that point.
+1. **Pass only read tools to every node.** A skill tool reaches a node only when it declares `access: "read"` ([Tool Object](/skills#tool-object)). Tools with `access: "write"` and tools with no `access` are withheld: they are not registered for the node, so the model can neither see nor call them.
+2. **Expose no other write path.** The agent runtime MUST NOT give the node external MCP servers from any source, including user or project settings and plugins (their tools are unclassified, so they count as writes), or built-in tools that can edit files, run shell commands, spawn subagents, or fetch arbitrary URLs (a GET can still trigger a webhook or exfiltrate data).
+3. **Record withheld tools** on the node result as `skippedWrites` (tool names), and tell the model which tools were withheld so it can describe what it would have written.
+4. Execute nodes through unconditional edges, and **stop** at the first node that has conditional outgoing edges (edges with `when` clauses), without evaluating them.
+5. Return the execution result with all nodes completed up to that point.
 
-This enables "analysis without action" — a workflow runs through gathering and analysis nodes but stops before making action decisions that require conditional routing.
+Rules 1 to 3 are what make a dry run side-effect free, on every workflow shape, including linear workflows with no conditional edges. Rule 4 keeps the dry-run path deterministic: the nodes visited depend only on the graph, never on a model's routing decision, and action branches that could only describe withheld writes are not run.
 
-Unconditional edges are deterministic transitions (e.g., `gather` &rarr; `investigate`). Conditional edges represent decision points (e.g., `investigate` &rarr; `create_issue` vs `skip`). Dry-run halts at decisions.
+A dry run is still useful: analysis nodes run with their read tools (log queries, code search, issue lookups) and produce real output.
 
 ## Execution Events
 
 A conforming executor MUST emit the following events during execution. Events are delivered to an observer callback. If the observer throws, the executor MUST NOT crash — observer errors are silently swallowed.
 
-| Event Type         | Payload                                           | Emitted When                                                                       |
-| ------------------ | ------------------------------------------------- | ---------------------------------------------------------------------------------- |
-| `workflow:start`   | `{ workflow: string }`                            | Before the first node executes.                                                    |
-| `sources:resolved` | `{ sources: Record<string, ResolvedSource> }`     | Once, after the Source resolution phase completes, before the first node executes. |
-| `node:enter`       | `{ node: string, instruction: string }`           | Before a node begins execution.                                                    |
-| `tool:call`        | `{ node: string, tool: string, input: unknown }`  | Before a tool is invoked.                                                          |
-| `tool:result`      | `{ node: string, tool: string, output: unknown }` | After a tool returns.                                                              |
-| `node:progress`    | `{ node: string, message: string }`               | During node execution (streaming status).                                          |
-| `node:exit`        | `{ node: string, result: NodeResult }`            | After a node completes.                                                            |
-| `route`            | `{ from: string, to: string, reason: string }`    | After an edge is selected for routing.                                             |
-| `workflow:end`     | `{ results: Record<string, NodeResult> }`         | After all execution is complete.                                                   |
+| Event Type         | Payload                                           | Emitted When                                                                                                                                   |
+| ------------------ | ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `workflow:start`   | `{ workflow: string }`                            | Before the first node executes.                                                                                                                |
+| `sources:resolved` | `{ sources: Record<string, ResolvedSource> }`     | Once, after the Source resolution phase completes, before the first node executes.                                                             |
+| `node:enter`       | `{ node: string, instruction: string }`           | Before a node begins execution.                                                                                                                |
+| `tool:call`        | `{ node: string, tool: string, input: unknown }`  | Before a tool is invoked.                                                                                                                      |
+| `tool:result`      | `{ node: string, tool: string, output: unknown }` | After a tool returns.                                                                                                                          |
+| `node:progress`    | `{ node: string, message: string }`               | During node execution (streaming status).                                                                                                      |
+| `node:exit`        | `{ node: string, result: NodeResult }`            | After a node completes.                                                                                                                        |
+| `node:amended`     | `{ node: string, result: NodeResult }`            | When a finished node's result changes after its `node:exit` (a budget stop at its route). Replaces the node's final result; not a second exit. |
+| `route`            | `{ from: string, to: string, reason: string }`    | After an edge is selected for routing.                                                                                                         |
+| `workflow:end`     | `{ results: Record<string, NodeResult> }`         | After all execution is complete.                                                                                                               |
 
 ### Event Ordering
 
@@ -111,11 +128,12 @@ A conforming executor MUST produce an `ExecutionTrace` after execution completes
 
 ### TraceEdge
 
-| Field    | Type   | Description                                                                                       |
-| -------- | ------ | ------------------------------------------------------------------------------------------------- |
-| `from`   | string | Source node ID.                                                                                   |
-| `to`     | string | Target node ID.                                                                                   |
-| `reason` | string | Why this edge was followed — the `when` condition text, or `"only path"` for unconditional edges. |
+| Field    | Type   | Description                                                                                                                                         |
+| -------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `from`   | string | Source node ID.                                                                                                                                     |
+| `to`     | string | Target node ID.                                                                                                                                     |
+| `reason` | string | Why this edge was followed — the `when` condition text, or `"only path"` for unconditional edges.                                                   |
+| `rung`   | string | For a conditional route, who chose it: `expr`, `decider` or `agent`. Absent for unconditional edges. See [Decision models](/edges#decision-models). |
 
 ### ExecutionResult
 

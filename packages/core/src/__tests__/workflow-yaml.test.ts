@@ -12,6 +12,7 @@ import { parse as parseYaml } from "yaml";
 
 import { triageWorkflow, implementWorkflow, seedContentWorkflow } from "../workflows/index.js";
 import { validateWorkflow, workflowZ } from "../schema.js";
+import { resolveNodePermissions } from "../node-policy.js";
 import type { Workflow } from "../types.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -153,6 +154,32 @@ describe("triage workflow specifics", () => {
     expect(investigateEdges.every((e) => e.when)).toBe(true);
   });
 
+  it("routes investigate with deterministic expressions (#461)", () => {
+    const expr = (to: string) => triageWorkflow.edges.find((e) => e.from === "investigate" && e.to === to)?.when;
+    expect(expr("create_issue")).toEqual({
+      expr: "investigate.novel_count > 0 && investigate.highest_severity in ['medium', 'high', 'critical']",
+    });
+    expect(expr("skip")).toEqual({
+      expr: "investigate.novel_count == 0 || investigate.highest_severity == 'low'",
+    });
+  });
+
+  it("routes create_issue with an expression over investigate.fixable_count (#357)", () => {
+    const fromCreate = triageWorkflow.edges.filter((e) => e.from === "create_issue");
+    expect(fromCreate.find((e) => e.to === "implement")?.when).toEqual({ expr: "investigate.fixable_count > 0" });
+    expect(fromCreate.find((e) => e.to === "notify")?.when).toBeUndefined();
+    const props = triageWorkflow.nodes.investigate.output!.properties as Record<string, any>;
+    expect(props.fixable_count.type).toBe("integer");
+    expect(triageWorkflow.nodes.investigate.output!.required).toContain("fixable_count");
+  });
+
+  it("every bundled route is free: no natural-language edge is left (#357)", () => {
+    for (const wf of [triageWorkflow, implementWorkflow, seedContentWorkflow]) {
+      const nl = wf.edges.filter((e) => typeof e.when === "string");
+      expect(nl, `${wf.id}: ${nl.map((e) => `${e.from}->${e.to}`).join(", ")}`).toEqual([]);
+    }
+  });
+
   it("notify is reachable from all branches", () => {
     const toNotify = triageWorkflow.edges.filter((e) => e.to === "notify");
     expect(toNotify.length).toBeGreaterThanOrEqual(3);
@@ -267,10 +294,10 @@ describe("triage implement node — fix-quality contract", () => {
     it("declares skipped_reason as an enum scoped to documented reasons", () => {
       const props = output!.properties as Record<string, any>;
       expect(props.skipped_reason).toBeDefined();
-      // Currently the only valid skip reason is open-pr-exists. Keeping
-      // this enum tight prevents drive-by additions; new reasons should
-      // come with a documented rationale and edge wiring.
-      expect(new Set(props.skipped_reason.enum)).toEqual(new Set(["open-pr-exists"]));
+      // open-pr-exists (Step 0b) and staged (Step 0, a --stage preview that
+      // filed no issue). Keeping this enum tight prevents drive-by additions;
+      // new reasons should come with a documented rationale and edge wiring.
+      expect(new Set(props.skipped_reason.enum)).toEqual(new Set(["open-pr-exists", "staged"]));
     });
 
     it("declares existing_pr_url as a URL string", () => {
@@ -417,8 +444,7 @@ describe("triage implement node — Step 0b open-PR precondition", () => {
   it("has an edge from implement to notify gated on test_status skipped", () => {
     const implementToNotify = triageWorkflow.edges.find((e) => e.from === "implement" && e.to === "notify");
     expect(implementToNotify).toBeDefined();
-    expect(implementToNotify!.when).toBeDefined();
-    expect(implementToNotify!.when!).toMatch(/skipped/);
+    expect(implementToNotify!.when).toEqual({ expr: "implement.test_status == 'skipped'" });
   });
 
   it("the implement→create_pr edge is now conditional, not unconditional", () => {
@@ -428,8 +454,7 @@ describe("triage implement node — Step 0b open-PR precondition", () => {
     // notify based on the implement node's output.
     const implementToCreatePr = triageWorkflow.edges.find((e) => e.from === "implement" && e.to === "create_pr");
     expect(implementToCreatePr).toBeDefined();
-    expect(implementToCreatePr!.when).toBeDefined();
-    expect(implementToCreatePr!.when!).toMatch(/pass|no-framework/);
+    expect(implementToCreatePr!.when).toEqual({ expr: "implement.test_status in ['pass', 'no-framework']" });
   });
 
   it("the judge rubric still covers the skipped case", () => {
@@ -467,20 +492,37 @@ describe("implement workflow specifics", () => {
     expect(implementWorkflow.entry).toBe("analyze");
   });
 
-  it("has three conditional edges from analyze (existing PR, fix, skip)", () => {
-    // analyze now branches three ways:
-    //   1. existing_pr_url is set → notify (no work to do)
-    //   2. risk low/medium with a clear plan → implement
-    //   3. too complex/risky/unclear → skip
+  it("routes analyze three ways with expressions and a default (existing PR, fix, skip)", () => {
+    // analyze branches three ways with no model call (#357):
+    //   1. has_open_pr → notify (no work to do)
+    //   2. no open PR, risk low/medium, clear plan → implement
+    //   3. anything else → skip (the default edge)
     const analyzeEdges = implementWorkflow.edges.filter((e) => e.from === "analyze");
     expect(analyzeEdges.length).toBe(3);
-    expect(analyzeEdges.every((e) => e.when)).toBe(true);
+    const when = (to: string) => analyzeEdges.find((e) => e.to === to)?.when;
+    expect(when("notify")).toEqual({ expr: "analyze.has_open_pr == true || exists analyze.existing_pr_url" });
+    expect(when("implement")).toEqual({
+      expr: "analyze.has_open_pr == false && !(exists analyze.existing_pr_url) && analyze.risk_level in ['low', 'medium'] && analyze.plan_is_clear == true",
+    });
+    expect(when("skip")).toBeUndefined();
+    // Every converted edge keeps its natural-language condition for the fall-through.
+    for (const e of analyzeEdges) expect(e.description).toBeTruthy();
+    expect(analyzeEdges.find((e) => e.to === "notify")!.description).toMatch(/existing_pr_url/);
   });
 
-  it("analyze → notify edge mentions existing_pr_url", () => {
-    const analyzeToNotify = implementWorkflow.edges.find((e) => e.from === "analyze" && e.to === "notify");
-    expect(analyzeToNotify).toBeDefined();
-    expect(analyzeToNotify!.when!).toMatch(/existing_pr_url/);
+  it("every bundled expression edge carries a natural-language description (#357)", () => {
+    for (const wf of [triageWorkflow, implementWorkflow, seedContentWorkflow]) {
+      const bare = wf.edges.filter((e) => e.when && typeof e.when === "object" && !e.description);
+      expect(bare, `${wf.id}: ${bare.map((e) => `${e.from}->${e.to}`).join(", ")}`).toEqual([]);
+    }
+  });
+
+  it("analyze declares the routing fields as required booleans and an enum", () => {
+    const out = implementWorkflow.nodes.analyze.output as { properties: Record<string, any>; required: string[] };
+    expect(out.properties.has_open_pr.type).toBe("boolean");
+    expect(out.properties.plan_is_clear.type).toBe("boolean");
+    expect(out.properties.risk_level.enum).toEqual(["low", "medium", "high"]);
+    expect(out.required).toEqual(expect.arrayContaining(["has_open_pr", "risk_level", "plan_is_clear"]));
   });
 
   it("analyze node instruction mentions the PR-existence check", () => {
@@ -569,26 +611,13 @@ describe("runtime Zod validation in loader", () => {
 describe("triage gather node: read-only scope enforcement", () => {
   const gather = triageWorkflow.nodes.gather;
 
-  it("denies every issue/PR/comment write tool from its skills", () => {
-    expect(gather.tools).toBeDefined();
-    expect(gather.tools!.deny).toEqual(
-      expect.arrayContaining([
-        "linear_create_issue",
-        "linear_add_comment",
-        "linear_update_issue",
-        "github_create_issue",
-        "github_add_comment",
-        "github_create_pr",
-      ]),
-    );
+  it("is read-only (#365): no write tool, no write built-in, on any harness", () => {
+    expect(gather.permissions).toBe("read");
+    expect(resolveNodePermissions(gather, triageWorkflow).access).toBe("read");
   });
 
-  it("does not declare an allow list (deny-only keeps new read tools available)", () => {
-    expect(gather.tools!.allow).toBeUndefined();
-  });
-
-  it("disallows the built-in file-editing tools (no code authoring mid-gather)", () => {
-    expect(gather.disallowed_tools).toEqual(expect.arrayContaining(["Write", "Edit", "NotebookEdit"]));
+  it("needs no agent-specific disallowed_tools (they made Codex refuse gather under strict)", () => {
+    expect(gather.disallowed_tools).toBeUndefined();
   });
 
   it("is fail-soft: a turn-cap death proceeds with partial context", () => {
@@ -606,41 +635,109 @@ describe("triage gather node: read-only scope enforcement", () => {
     expect(instr).not.toMatch(/Use every tool available/i);
   });
 
-  it("downstream write nodes keep their write tools", () => {
-    // create_issue must still be able to create issues and comment.
-    const createIssueDeny = triageWorkflow.nodes.create_issue.tools?.deny ?? [];
-    expect(createIssueDeny).not.toContain("linear_create_issue");
-    expect(createIssueDeny).not.toContain("linear_add_comment");
-    // but never PRs
-    expect(createIssueDeny).toContain("github_create_pr");
-
-    // create_pr must still be able to open PRs.
-    const createPrDeny = triageWorkflow.nodes.create_pr.tools?.deny ?? [];
-    expect(createPrDeny).not.toContain("github_create_pr");
-
-    // skip must still be able to +1 and reopen.
-    const skipDeny = triageWorkflow.nodes.skip.tools?.deny ?? [];
-    expect(skipDeny).not.toContain("linear_add_comment");
-    expect(skipDeny).not.toContain("linear_update_issue");
-    expect(skipDeny).toContain("github_create_pr");
-  });
-
-  it("investigate denies the same write tools its instruction forbids", () => {
-    const deny = triageWorkflow.nodes.investigate.tools?.deny ?? [];
-    for (const tool of [
-      "linear_create_issue",
-      "linear_add_comment",
-      "github_create_issue",
-      "github_add_comment",
-      "github_create_pr",
-    ]) {
-      expect(deny).toContain(tool);
-    }
+  it("investigate is read-only too", () => {
+    expect(resolveNodePermissions(triageWorkflow.nodes.investigate, triageWorkflow).access).toBe("read");
   });
 
   it("implement denies the PR tool (create_pr is the only PR-opening node)", () => {
     const deny = triageWorkflow.nodes.implement.tools?.deny ?? [];
     expect(deny).toContain("github_create_pr");
+  });
+});
+
+// ─── Built-in workflows on safe outputs (#365) ──────────────────
+
+describe("built-in workflows: least privilege and safe outputs (#365)", () => {
+  const builtins = [
+    ["triage", triageWorkflow],
+    ["implement", implementWorkflow],
+  ] as const;
+  const githubAndLinearWrites = [
+    "github_create_issue",
+    "github_add_comment",
+    "github_create_pr",
+    "github_add_labels",
+    "linear_create_issue",
+    "linear_add_comment",
+    "linear_update_issue",
+  ];
+
+  it.each(builtins)("%s declares a workflow permission ceiling and a safe_outputs policy", (_id, wf) => {
+    expect(wf.permissions).toBeDefined();
+    expect(wf.safe_outputs?.allow?.length).toBeGreaterThan(0);
+    expect(wf.safe_outputs?.max).toBeGreaterThan(0);
+    expect(validateWorkflow(wf)).toEqual([]);
+  });
+
+  it.each(builtins)("%s: only the code-changing nodes and notify are write nodes", (_id, wf) => {
+    const writers = Object.entries(wf.nodes)
+      .filter(([, n]) => resolveNodePermissions(n, wf).access === "write")
+      .map(([id]) => id)
+      .sort();
+    expect(writers).toEqual(["create_pr", "implement", "notify"]);
+  });
+
+  it.each(builtins)("%s: no node can call a GitHub or Linear write tool directly", (_id, wf) => {
+    for (const [id, node] of Object.entries(wf.nodes)) {
+      if (resolveNodePermissions(node, wf).access === "read") continue;
+      const deny = new Set(node.tools?.deny ?? []);
+      const skillWrites = githubAndLinearWrites.filter((t) => node.skills.some((s) => t.startsWith(`${s}_`)));
+      for (const t of skillWrites) expect(deny.has(t), `${id} can call ${t}`).toBe(true);
+    }
+  });
+
+  it("triage files issues and +1 comments only as capped outputs", () => {
+    const create = triageWorkflow.nodes.create_issue;
+    expect(create.outputs!.map((o) => o.type).sort()).toEqual(["comment", "issue", "issue_state"]);
+    for (const o of create.outputs!) expect(o.max).toBeGreaterThan(0);
+    expect(triageWorkflow.nodes.skip.outputs).toEqual([
+      { type: "comment", max: 10 },
+      { type: "issue_state", state: "reopen", max: 10 },
+    ]);
+  });
+
+  it("triage reopens closed duplicates (and never closes): capped issue_state, reopen only, inside the ceiling", () => {
+    expect(triageWorkflow.safe_outputs!.allow).toContain("issue_state");
+    for (const id of ["create_issue", "skip"]) {
+      const node = triageWorkflow.nodes[id];
+      expect(node.outputs).toContainEqual({ type: "issue_state", state: "reopen", max: 10 });
+      expect(node.instruction as string).toMatch(/issue_state/);
+    }
+  });
+
+  it("the PR is an output of create_pr, which stays a write node only to push the branch", () => {
+    for (const wf of [triageWorkflow, implementWorkflow]) {
+      const pr = wf.nodes.create_pr;
+      expect(pr.outputs).toEqual([expect.objectContaining({ type: "pr", max: 1 })]);
+      expect(pr.permissions).toBe("write");
+      expect(pr.tools!.deny).toContain("github_create_pr");
+      expect(pr.instruction as string).toMatch(/Push the branch/);
+    }
+  });
+
+  it("implement nodes deny the web portably instead of by Claude tool name", () => {
+    for (const wf of [triageWorkflow, implementWorkflow]) {
+      expect(wf.nodes.implement.permissions).toEqual({ access: "write", deny: ["net"] });
+      expect(wf.nodes.implement.disallowed_tools).toBeUndefined();
+    }
+  });
+
+  it("implement's skip comment is pinned to the run's issue", () => {
+    expect(implementWorkflow.nodes.skip.outputs).toEqual([
+      { type: "comment", max: 1, number: { input: "issueIdentifier" } },
+    ]);
+  });
+
+  it("the triage implement node reads the new issue's identifier from safe_outputs, and stops on a staged preview", () => {
+    const instr = triageWorkflow.nodes.implement.instruction as string;
+    expect(instr).toMatch(/context\.create_issue\.safe_outputs/);
+    expect(instr).toMatch(/skipped_reason: "staged"/);
+  });
+
+  it("no built-in declares Claude-only tool names", () => {
+    for (const wf of [triageWorkflow, implementWorkflow]) {
+      for (const [id, node] of Object.entries(wf.nodes)) expect(node.disallowed_tools, id).toBeUndefined();
+    }
   });
 });
 
@@ -654,7 +751,8 @@ describe("triage create_pr node: Linear magic words", () => {
   });
 
   it("adds the Linear Fixes line keyed to the created issue identifier", () => {
-    expect(instr).toMatch(/Fixes \{context\.create_issue\.issueIdentifier\}/);
+    expect(instr).toMatch(/Fixes ISSUE_ID/);
+    expect(instr).toMatch(/context\.create_issue\.safe_outputs/);
     expect(instr).toMatch(/Fixes OF{2}-1234/);
     expect(instr).toMatch(/Linear/);
   });
