@@ -13,21 +13,21 @@
   },
   "dependencies": {
     "@astrojs/react": "^5.0.7",
-    "@astrojs/starlight": "0.42.8",
+    "@astrojs/starlight": "0.43.4",
     "@sweny-ai/core": "*",
     "@sweny-ai/studio": "^8.0.0",
-    "@types/react": "^19.3.0",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vercel/analytics": "^2.0.1",
-    "@vercel/speed-insights": "^2.0.0",
-    "ajv": "^8.20.0",
+    "@vercel/speed-insights": "^2.1.1",
+    "ajv": "^8.21.0",
     "ajv-draft-04": "^1.0.0",
-    "astro": "7.4.5",
-    "cookie": "^2.0.1",
-    "mermaid": "12.3.0",
+    "astro": "7.5.3",
+    "cookie": "^2.0.2",
+    "mermaid": "12.4.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "sharp": "^0.35.4"
+    "sharp": "^0.35.6"
   },
   "devDependencies": {
     "vitest": "^4.1.12"
